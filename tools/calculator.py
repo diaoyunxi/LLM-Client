@@ -26,12 +26,22 @@ def run(expression: str):
             if isinstance(node, ast.Expression):
                 return _eval(node.body)
             elif isinstance(node, ast.Constant):
-                return node.value
+                value = node.value
+                # 只接受数值常量。放行字符串/bytes 时，'a' * 10**9 会绕过
+                # 下面乘法只对 int 结果做的大小检查，直接分配上 GB 内存。
+                if isinstance(value, bool) or not isinstance(value, (int, float, complex)):
+                    raise ValueError("只允许数值常量")
+                return value
             elif isinstance(node, ast.Num):  # Python < 3.8
                 return node.n
             elif isinstance(node, ast.BinOp):
                 left = _eval(node.left)
                 right = _eval(node.right)
+                # 白名单是"数学运算"，非数值操作数（字符串拼接/重复等）
+                # 不属于计算器语义，且会让上面的资源上限失效
+                if any(isinstance(v, bool) or not isinstance(v, (int, float, complex))
+                       for v in (left, right)):
+                    raise ValueError("运算对象必须是数值")
                 if isinstance(node.op, ast.Add):
                     return left + right
                 elif isinstance(node.op, ast.Sub):
