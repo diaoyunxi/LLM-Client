@@ -23,11 +23,10 @@ TOOL_PARAMETERS:
         default: 10000
 """
 
-import subprocess
+import logging
 import os
 import shlex
-import logging
-
+import subprocess
 
 logger = logging.getLogger("shell_exec")
 
@@ -57,34 +56,118 @@ DANGEROUS_COMMANDS = [
 # 例如: python3 -c "import os; os.system('rm -rf /')" 可绕过白名单执行任意命令。
 ALLOWED_COMMANDS = {
     # 文件与目录查看
-    "ls", "cat", "echo", "pwd", "head", "tail", "wc", "sort", "uniq",
-    "cut", "tr", "diff", "find", "grep", "egrep", "fgrep", "which",
-    "whereis", "file", "stat", "du", "basename", "dirname", "realpath",
+    "ls",
+    "cat",
+    "echo",
+    "pwd",
+    "head",
+    "tail",
+    "wc",
+    "sort",
+    "uniq",
+    "cut",
+    "tr",
+    "diff",
+    "find",
+    "grep",
+    "egrep",
+    "fgrep",
+    "which",
+    "whereis",
+    "file",
+    "stat",
+    "du",
+    "basename",
+    "dirname",
+    "realpath",
     "readlink",
     # 系统信息
-    "whoami", "hostname", "date", "uname", "id", "groups", "uptime",
-    "w", "last", "env", "printenv", "df", "free", "ps", "lscpu",
-    "lsmem", "lsblk",
+    "whoami",
+    "hostname",
+    "date",
+    "uname",
+    "id",
+    "groups",
+    "uptime",
+    "w",
+    "last",
+    "env",
+    "printenv",
+    "df",
+    "free",
+    "ps",
+    "lscpu",
+    "lsmem",
+    "lsblk",
     # 网络诊断（只读）
-    "ping", "nslookup", "dig", "ifconfig", "ip", "netstat", "ss",
-    "lsof", "dmesg",
+    "ping",
+    "nslookup",
+    "dig",
+    "ifconfig",
+    "ip",
+    "netstat",
+    "ss",
+    "lsof",
+    "dmesg",
     # 版本控制（只读操作安全）
     "git",
     # 文件操作
-    "mkdir", "touch", "cp", "mv", "ln", "tar", "zip", "unzip",
-    "gzip", "gunzip", "sed", "awk", "xargs", "tee", "seq", "yes",
-    "test", "expr", "bc", "cal",
+    "mkdir",
+    "touch",
+    "cp",
+    "mv",
+    "ln",
+    "tar",
+    "zip",
+    "unzip",
+    "gzip",
+    "gunzip",
+    "sed",
+    "awk",
+    "xargs",
+    "tee",
+    "seq",
+    "yes",
+    "test",
+    "expr",
+    "bc",
+    "cal",
 }
 
 # 已知可通过 -c / -e 等参数执行任意代码的解释器/编译器，
 # 即使通过其他途径出现在命令中也需要额外检查
-_INTERPRETER_COMMANDS = frozenset({
-    "python", "python3", "python3.11", "python3.12", "python3.10",
-    "pip", "pip3", "node", "npm", "npx", "go", "java", "javac",
-    "ruby", "perl", "php", "lua", "bash", "sh", "zsh",
-    "mvn", "gradle", "cargo", "rustc", "make", "cmake",
-    "curl", "wget",  # 可下载并管道执行任意脚本
-})
+_INTERPRETER_COMMANDS = frozenset(
+    {
+        "python",
+        "python3",
+        "python3.11",
+        "python3.12",
+        "python3.10",
+        "pip",
+        "pip3",
+        "node",
+        "npm",
+        "npx",
+        "go",
+        "java",
+        "javac",
+        "ruby",
+        "perl",
+        "php",
+        "lua",
+        "bash",
+        "sh",
+        "zsh",
+        "mvn",
+        "gradle",
+        "cargo",
+        "rustc",
+        "make",
+        "cmake",
+        "curl",
+        "wget",  # 可下载并管道执行任意脚本
+    }
+)
 
 # 即使通过白名单，仍需检查特定命令的危险参数/子命令
 # 防止通过合法命令的特定参数绕过安全限制 (CWE-78)
@@ -92,9 +175,24 @@ _SUBCOMMAND_RESTRICTIONS = {
     "git": {
         # git 的只读子命令白名单 — 其他子命令（如 clone/push/pull 可能执行远程代码）
         "allowed_subcommands": {
-            "status", "log", "diff", "show", "branch", "tag", "remote",
-            "stash", "reflog", "shortlog", "blame", "describe", "rev-parse",
-            "ls-files", "ls-remote", "config", "help", "version",
+            "status",
+            "log",
+            "diff",
+            "show",
+            "branch",
+            "tag",
+            "remote",
+            "stash",
+            "reflog",
+            "shortlog",
+            "blame",
+            "describe",
+            "rev-parse",
+            "ls-files",
+            "ls-remote",
+            "config",
+            "help",
+            "version",
         },
         "dangerous_flags": {"--upload-pack", "--receive-pack", "--exec"},
     },
@@ -127,7 +225,7 @@ def _check_whitelist(command: str) -> tuple[bool, str]:
     """
     try:
         tokens = shlex.split(command)
-    except ValueError as e:
+    except ValueError:
         return False, "命令解析失败"
     if not tokens:
         return False, "命令为空"
@@ -138,10 +236,7 @@ def _check_whitelist(command: str) -> tuple[bool, str]:
     # 二次检查：即使基础名在白名单中，若属于解释器类命令仍需拒绝
     # 防止攻击者通过 python3 -c / node -e 等方式执行任意代码 (CWE-78)
     if base_cmd in _INTERPRETER_COMMANDS:
-        return False, (
-            f"命令 '{base_cmd}' 属于解释器/编译器，"
-            "可通过 -c/-e 参数执行任意代码，出于安全考虑已禁止"
-        )
+        return False, (f"命令 '{base_cmd}' 属于解释器/编译器，可通过 -c/-e 参数执行任意代码，出于安全考虑已禁止")
     # 子命令级别二次校验（如 git 仅允许只读子命令）
     sub_ok, sub_reason = _check_subcommand(tokens)
     if not sub_ok:
@@ -167,10 +262,7 @@ def _check_subcommand(tokens: list[str]) -> tuple[bool, str]:
     if allowed_subs and len(tokens) > 1:
         sub = tokens[1]
         if not sub.startswith("-") and sub not in allowed_subs:
-            return False, (
-                f"命令 '{base_cmd} {sub}' 的子命令不在只读白名单中，"
-                "仅允许 status/log/diff/show 等只读操作"
-            )
+            return False, (f"命令 '{base_cmd} {sub}' 的子命令不在只读白名单中，仅允许 status/log/diff/show 等只读操作")
     return True, ""
 
 
@@ -223,7 +315,7 @@ def run(command: str, timeout: int = 30, working_dir: str = ".", max_output: int
                 "output": "",
                 "exit_code": -1,
             }
-    except ValueError as e:
+    except ValueError:
         return {
             "success": False,
             "error": "命令解析错误",
@@ -257,7 +349,7 @@ def run(command: str, timeout: int = 30, working_dir: str = ".", max_output: int
             stdout = stdout[:max_output] + f"\n... (输出已截断，共 {len(process.stdout or '')} 字符)"
             stdout_truncated = True
         if len(stderr) > max_output // 2:
-            stderr = stderr[:max_output // 2] + "\n... (错误输出已截断)"
+            stderr = stderr[: max_output // 2] + "\n... (错误输出已截断)"
             stderr_truncated = True
 
         return {
