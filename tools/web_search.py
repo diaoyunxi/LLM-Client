@@ -13,28 +13,50 @@ TOOL_PARAMETERS:
         default: 5
 """
 
-import requests
-import re
-import json
 import logging
+import re
 from urllib.parse import quote_plus, unquote
 
+import requests
 
 logger = logging.getLogger("web_search")
 
 
 # SSRF 防护：禁止访问私有/内部地址 (CWE-918)
 _BLOCKED_HOSTS = {
-    "localhost", "127.0.0.1", "0.0.0.0", "[::1]", "::1",
+    "localhost",
+    "127.0.0.1",
+    "0.0.0.0",
+    "[::1]",
+    "::1",
     "169.254.169.254",  # AWS/GCP 元数据
     "metadata.google.internal",  # GCP 元数据
     "[fd00::1]",  # ULA
 }
 _ALLOWED_SCHEMES = {"http", "https"}
-_BLOCKED_PREFIXES = ("10.", "172.16.", "172.17.", "172.18.", "172.19.", "172.20.",
-                     "172.21.", "172.22.", "172.23.", "172.24.", "172.25.",
-                     "172.26.", "172.27.", "172.28.", "172.29.", "172.30.",
-                     "172.31.", "192.168.", "100.64.", "127.")
+_BLOCKED_PREFIXES = (
+    "10.",
+    "172.16.",
+    "172.17.",
+    "172.18.",
+    "172.19.",
+    "172.20.",
+    "172.21.",
+    "172.22.",
+    "172.23.",
+    "172.24.",
+    "172.25.",
+    "172.26.",
+    "172.27.",
+    "172.28.",
+    "172.29.",
+    "172.30.",
+    "172.31.",
+    "192.168.",
+    "100.64.",
+    "127.",
+)
+
 
 def _is_safe_url(url: str) -> bool:
     """校验 URL 是否指向公网地址，防止 SSRF 攻击 (CWE-918)
@@ -42,6 +64,7 @@ def _is_safe_url(url: str) -> bool:
     同时校验 scheme 仅允许 http/https，防止 file://、gopher:// 等协议滥用。
     """
     from urllib.parse import urlparse
+
     try:
         parsed = urlparse(url)
         # Scheme 校验：仅允许 http/https
@@ -56,6 +79,7 @@ def _is_safe_url(url: str) -> bool:
     except Exception:
         return False
 
+
 def _search_duckduckgo(query: str, max_results: int = 5) -> list:
     """
     通过 DuckDuckGo HTML 版本获取搜索结果
@@ -63,7 +87,7 @@ def _search_duckduckgo(query: str, max_results: int = 5) -> list:
     """
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     }
@@ -85,7 +109,7 @@ def _search_duckduckgo(query: str, max_results: int = 5) -> list:
             r'<a rel="nofollow" class="result__a"[^>]*href="([^"]*)"[^>]*>(.*?)</a>.*?'
             r'<a class="result__snippet"[^>]*>(.*?)</a>',
             html,
-            re.DOTALL
+            re.DOTALL,
         )
 
         if not result_blocks:
@@ -94,53 +118,59 @@ def _search_duckduckgo(query: str, max_results: int = 5) -> list:
                 r'<a[^>]*class="result__a"[^>]*href="([^"]*)"[^>]*>(.*?)</a>.*?'
                 r'<a[^>]*class="result__snippet"[^>]*>(.*?)</a>',
                 html,
-                re.DOTALL
+                re.DOTALL,
             )
             if result_blocks_v2:
                 for link, title, snippet in result_blocks_v2[:max_results]:
-                    clean_title = re.sub(r'<[^>]+>', '', title).strip()
-                    clean_snippet = re.sub(r'<[^>]+>', '', snippet).strip()
+                    clean_title = re.sub(r"<[^>]+>", "", title).strip()
+                    clean_snippet = re.sub(r"<[^>]+>", "", snippet).strip()
                     actual_url = ""
-                    match = re.search(r'uddg=([^&]+)', link)
+                    match = re.search(r"uddg=([^&]+)", link)
                     if match:
                         actual_url = unquote(match.group(1))
                     if clean_title:
-                        results.append({
-                            "title": clean_title,
-                            "snippet": clean_snippet,
-                            "url": actual_url,
-                        })
+                        results.append(
+                            {
+                                "title": clean_title,
+                                "snippet": clean_snippet,
+                                "url": actual_url,
+                            }
+                        )
             else:
                 # 最终降级：无 href 的匹配
                 result_blocks = re.findall(
                     r'<a[^>]*class="result__a"[^>]*>(.*?)</a>.*?'
                     r'<a[^>]*class="result__snippet"[^>]*>(.*?)</a>',
                     html,
-                    re.DOTALL
+                    re.DOTALL,
                 )
                 for title, snippet in result_blocks[:max_results]:
-                    clean_title = re.sub(r'<[^>]+>', '', title).strip()
-                    clean_snippet = re.sub(r'<[^>]+>', '', snippet).strip()
+                    clean_title = re.sub(r"<[^>]+>", "", title).strip()
+                    clean_snippet = re.sub(r"<[^>]+>", "", snippet).strip()
                     if clean_title:
-                        results.append({
-                            "title": clean_title,
-                            "snippet": clean_snippet,
-                            "url": "",
-                        })
+                        results.append(
+                            {
+                                "title": clean_title,
+                                "snippet": clean_snippet,
+                                "url": "",
+                            }
+                        )
         else:
             for link, title, snippet in result_blocks[:max_results]:
-                clean_title = re.sub(r'<[^>]+>', '', title).strip()
-                clean_snippet = re.sub(r'<[^>]+>', '', snippet).strip()
+                clean_title = re.sub(r"<[^>]+>", "", title).strip()
+                clean_snippet = re.sub(r"<[^>]+>", "", snippet).strip()
                 # DuckDuckGo 的链接是跳转链接，提取实际 URL
                 actual_url = ""
-                match = re.search(r'uddg=([^&]+)', link)
+                match = re.search(r"uddg=([^&]+)", link)
                 if match:
                     actual_url = unquote(match.group(1))
-                results.append({
-                    "title": clean_title,
-                    "snippet": clean_snippet,
-                    "url": actual_url,
-                })
+                results.append(
+                    {
+                        "title": clean_title,
+                        "snippet": clean_snippet,
+                        "url": actual_url,
+                    }
+                )
 
     except requests.RequestException as e:
         logger.warning("DuckDuckGo HTML 搜索失败: %s", e)
@@ -170,12 +200,14 @@ def _search_ddg_api(query: str, max_results: int = 5) -> list:
         # Abstract（即时回答）
         abstract = data.get("Abstract", "")
         if abstract:
-            results.append({
-                "title": data.get("Heading", ""),
-                "snippet": abstract,
-                "url": data.get("AbstractURL", ""),
-                "source": "DuckDuckGo Instant Answer",
-            })
+            results.append(
+                {
+                    "title": data.get("Heading", ""),
+                    "snippet": abstract,
+                    "url": data.get("AbstractURL", ""),
+                    "source": "DuckDuckGo Instant Answer",
+                }
+            )
 
         # RelatedTopics
         topics = data.get("RelatedTopics", [])
@@ -183,12 +215,14 @@ def _search_ddg_api(query: str, max_results: int = 5) -> list:
             if isinstance(topic, dict):
                 text = topic.get("Text", "")
                 if text:
-                    results.append({
-                        "title": text[:80],
-                        "snippet": text,
-                        "url": topic.get("FirstURL", ""),
-                        "source": "DuckDuckGo Related",
-                    })
+                    results.append(
+                        {
+                            "title": text[:80],
+                            "snippet": text,
+                            "url": topic.get("FirstURL", ""),
+                            "source": "DuckDuckGo Related",
+                        }
+                    )
 
         return results
     except Exception as e:

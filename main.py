@@ -12,8 +12,8 @@ LLM 客户端统一入口
     python main.py --backend llamacpp --host localhost --port 8080
 """
 
-import sys
 import argparse
+import sys
 
 
 def main():
@@ -25,7 +25,7 @@ def main():
   %(prog)s --mode cli --backend ollama --model llama3.1
   %(prog)s --mode gui --backend llamacpp --host 192.168.1.100 --port 8080
   %(prog)s --mode cli --image ./photo.png "描述这张图片"
-        """
+        """,
     )
 
     parser.add_argument(
@@ -105,6 +105,7 @@ def main():
     # 根据模式启动对应界面
     if args.mode == "cli":
         from interfaces.cli import run_cli
+
         # 直接传递参数, 不重写 sys.argv
         run_cli(
             backend=args.backend,
@@ -121,10 +122,12 @@ def main():
 
     elif args.mode == "tui":
         from interfaces.tui import run_tui
+
         run_tui()
 
     elif args.mode == "gui":
         from interfaces.gui import run_gui
+
         run_gui()
 
     else:

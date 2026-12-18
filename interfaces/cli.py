@@ -3,18 +3,16 @@
 最简洁的交互方式，无需额外依赖
 """
 
+import argparse
 import os
 import sys
-import json
-import argparse
-from typing import Optional
 
 # 将上级目录加入路径
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from core.backend import OllamaBackend, LlamaCppBackend, StreamChunk
-from core.conversation import Conversation
 from core.agent import AgentLoop
+from core.backend import LlamaCppBackend, OllamaBackend
+from core.conversation import Conversation
 from core.tools.loader import ToolLoader
 
 
@@ -26,7 +24,7 @@ def print_banner():
     print()
 
 
-def select_model(backend) -> Optional[str]:
+def select_model(backend) -> str | None:
     """交互式选择模型"""
     models = backend.list_models()
     if not models:
@@ -55,10 +53,18 @@ def select_model(backend) -> Optional[str]:
         print("无效选择，请重试。")
 
 
-def run_cli(backend: str = None, host: str = None, port: int = None,
-            model: str = None, tools_dir: str = None, system: str = None,
-            image: str = None, think: bool = False,
-            temperature: float = 0.7, max_iterations: int = 10):
+def run_cli(
+    backend: str | None = None,
+    host: str | None = None,
+    port: int | None = None,
+    model: str | None = None,
+    tools_dir: str | None = None,
+    system: str | None = None,
+    image: str | None = None,
+    think: bool = False,
+    temperature: float = 0.7,
+    max_iterations: int = 10,
+):
     """
     启动 CLI 界面
 
@@ -78,24 +84,23 @@ def run_cli(backend: str = None, host: str = None, port: int = None,
     # 若未通过参数传入, 则从命令行解析 (兼容直接运行)
     if backend is None:
         parser = argparse.ArgumentParser(description="LLM 客户端 CLI")
-        parser.add_argument("--backend", choices=["ollama", "llamacpp"], default="ollama",
-                            help="后端类型")
+        parser.add_argument("--backend", choices=["ollama", "llamacpp"], default="ollama", help="后端类型")
         parser.add_argument("--host", default="localhost", help="后端主机地址")
         parser.add_argument("--port", type=int, default=None, help="后端端口")
         parser.add_argument("--model", default="", help="模型名称")
         parser.add_argument("--tools-dir", default="tools", help="工具目录")
         parser.add_argument("--system", default="", help="系统提示词")
         parser.add_argument("--image", default="", help="上传图片路径（多模态）")
-        parser.add_argument("--think", action="store_true", default=False,
-                            help="启用模型思考过程显示（需模型支持，如 DeepSeek-R1）")
-        parser.add_argument("--temperature", type=float, default=0.7,
-                            help="生成温度 (默认: 0.7)")
-        parser.add_argument("--max-iterations", type=int, default=10,
-                            help="智能体最大迭代次数 (默认: 10)")
+        parser.add_argument(
+            "--think", action="store_true", default=False, help="启用模型思考过程显示（需模型支持，如 DeepSeek-R1）"
+        )
+        parser.add_argument("--temperature", type=float, default=0.7, help="生成温度 (默认: 0.7)")
+        parser.add_argument("--max-iterations", type=int, default=10, help="智能体最大迭代次数 (默认: 10)")
         args = parser.parse_args()
     else:
         # 使用直接传入的参数
         from types import SimpleNamespace
+
         args = SimpleNamespace(
             backend=backend,
             host=host or "localhost",
@@ -190,7 +195,7 @@ def run_cli(backend: str = None, host: str = None, port: int = None,
             if cmd in ("quit", "exit", "q"):
                 print("再见！")
                 break
-            elif cmd == "help":
+            if cmd == "help":
                 print_help()
             elif cmd == "clear":
                 conversation.clear()

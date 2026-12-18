@@ -10,19 +10,21 @@ import json
 import os
 import re
 import time
-from dataclasses import dataclass, field, asdict
-from typing import List, Dict, Any, Optional
+from dataclasses import dataclass, field
+from typing import Any
+
 from .backend import ChatMessage
 
 
 @dataclass
 class Message:
     """内部消息表示"""
+
     role: str
     content: str
-    images: List[str] = field(default_factory=list)
+    images: list[str] = field(default_factory=list)
     timestamp: float = field(default_factory=time.time)
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
     thinking: str = ""  # 模型思考过程（仅 assistant 消息）
 
     def to_chat_message(self) -> ChatMessage:
@@ -52,21 +54,24 @@ class Message:
 @dataclass
 class Conversation:
     """对话会话"""
+
     id: str
     title: str = "新对话"
-    messages: List[Message] = field(default_factory=list)
+    messages: list[Message] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     model: str = ""
     system_prompt: str = ""
-    metadata: Dict[str, Any] = field(default_factory=dict)
-    _auto_save_path: Optional[str] = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+    _auto_save_path: str | None = None
 
     def __post_init__(self):
         if not self.id:
             self.id = f"conv_{int(time.time() * 1000)}"
 
-    def add_message(self, role: str, content: str, images: List[str] = None, thinking: str = "", **kwargs) -> Message:
+    def add_message(
+        self, role: str, content: str, images: list[str] | None = None, thinking: str = "", **kwargs
+    ) -> Message:
         """添加消息"""
         msg = Message(
             role=role,
@@ -91,7 +96,7 @@ class Conversation:
         self.updated_at = time.time()
         self.auto_save()
 
-    def get_context_messages(self, max_messages: int = 50) -> List[ChatMessage]:
+    def get_context_messages(self, max_messages: int = 50) -> list[ChatMessage]:
         """
         获取用于发送给模型的消息列表
         包含 system prompt 和最近的消息
@@ -134,21 +139,21 @@ class Conversation:
             if not text:
                 continue
             # 统计中文字符数
-            chinese_chars = len(re.findall(r'[\u4e00-\u9fff]', text))
+            chinese_chars = len(re.findall(r"[\u4e00-\u9fff]", text))
             # 去除中文后按空格分词统计英文单词数
-            non_chinese = re.sub(r'[\u4e00-\u9fff]', ' ', text)
+            non_chinese = re.sub(r"[\u4e00-\u9fff]", " ", text)
             english_words = len(non_chinese.split())
             # 中文约 1.5 token/字, 英文约 1.5 token/词
             total += int(chinese_chars * 1.5 + english_words * 1.5)
         # 加上 system prompt 的 token
         if self.system_prompt:
-            chinese_chars = len(re.findall(r'[\u4e00-\u9fff]', self.system_prompt))
-            non_chinese = re.sub(r'[\u4e00-\u9fff]', ' ', self.system_prompt)
+            chinese_chars = len(re.findall(r"[\u4e00-\u9fff]", self.system_prompt))
+            non_chinese = re.sub(r"[\u4e00-\u9fff]", " ", self.system_prompt)
             english_words = len(non_chinese.split())
             total += int(chinese_chars * 1.5 + english_words * 1.5)
         return total
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
             "title": self.title,
@@ -171,7 +176,7 @@ class Conversation:
         }
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "Conversation":
+    def from_dict(cls, data: dict[str, Any]) -> "Conversation":
         conv = cls(
             id=data.get("id", ""),
             title=data.get("title", "新对话"),
@@ -185,14 +190,16 @@ class Conversation:
             # 跳过格式不完整的消息，防止单条损坏消息导致整个对话加载失败
             if not isinstance(m, dict) or "role" not in m or "content" not in m:
                 continue
-            conv.messages.append(Message(
-                role=m["role"],
-                content=m["content"],
-                images=m.get("images", []),
-                timestamp=m.get("timestamp", time.time()),
-                metadata=m.get("metadata", {}),
-                thinking=m.get("thinking", ""),
-            ))
+            conv.messages.append(
+                Message(
+                    role=m["role"],
+                    content=m["content"],
+                    images=m.get("images", []),
+                    timestamp=m.get("timestamp", time.time()),
+                    metadata=m.get("metadata", {}),
+                    thinking=m.get("thinking", ""),
+                )
+            )
         return conv
 
     def save(self, filepath: str) -> None:
@@ -202,6 +209,7 @@ class Conversation:
         （崩溃/断电）导致文件被截断或损坏 (CWE-682)。
         """
         import tempfile
+
         dir_name = os.path.dirname(os.path.abspath(filepath))
         os.makedirs(dir_name, exist_ok=True)
         fd, tmp_path = tempfile.mkstemp(suffix=".tmp", dir=dir_name)
@@ -231,5 +239,5 @@ class Conversation:
     @classmethod
     def load(cls, filepath: str) -> "Conversation":
         """从文件加载对话"""
-        with open(filepath, "r", encoding="utf-8") as f:
+        with open(filepath, encoding="utf-8") as f:
             return cls.from_dict(json.load(f))
