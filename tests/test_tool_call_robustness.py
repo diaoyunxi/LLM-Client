@@ -14,7 +14,7 @@ def _loop() -> AgentLoop:
 
 def test_code_block_with_non_object_json_is_ignored():
     agent = _loop()
-    for raw in ("123", "true", '"tool"', "null", "[\"tool\", 1]", "[1, 2]"):
+    for raw in ("123", "true", '"tool"', "null", '["tool", 1]', "[1, 2]"):
         content = f"```json\n{raw}\n```"
         assert agent._extract_tool_calls(content) == []
 
@@ -22,9 +22,7 @@ def test_code_block_with_non_object_json_is_ignored():
 def test_code_block_with_object_still_parses():
     agent = _loop()
     content = '```tool\n{"tool": "calculator", "parameters": {"expr": "1+1"}}\n```'
-    assert agent._extract_tool_calls(content) == [
-        {"name": "calculator", "arguments": {"expr": "1+1"}}
-    ]
+    assert agent._extract_tool_calls(content) == [{"name": "calculator", "arguments": {"expr": "1+1"}}]
 
 
 def test_arguments_are_always_dict():
@@ -42,9 +40,5 @@ def test_arguments_are_always_dict():
 
 def test_normalize_tool_call_wraps_non_dict_arguments():
     agent = _loop()
-    assert agent._normalize_tool_call({"tool": "x", "arguments": [1]}) == {
-        "name": "x", "arguments": {"input": [1]}
-    }
-    assert agent._normalize_tool_call({"name": "x", "params": 42}) == {
-        "name": "x", "arguments": {"input": 42}
-    }
+    assert agent._normalize_tool_call({"tool": "x", "arguments": [1]}) == {"name": "x", "arguments": {"input": [1]}}
+    assert agent._normalize_tool_call({"name": "x", "params": 42}) == {"name": "x", "arguments": {"input": 42}}
