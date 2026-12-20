@@ -82,7 +82,9 @@ class AgentLoop:
         for match in re.finditer(code_block_pattern, content, re.DOTALL):
             try:
                 data = json.loads(match.group(1).strip())
-                if "tool" in data or "name" in data:
+                # 代码块里可能是任意合法 JSON（数字、数组、字符串），
+                # 只有对象才可能是工具调用；否则 `in` / `.get` 会直接抛异常
+                if isinstance(data, dict) and ("tool" in data or "name" in data):
                     tool_calls.append(self._normalize_tool_call(data))
             except json.JSONDecodeError:
                 pass
@@ -114,7 +116,7 @@ class AgentLoop:
                         candidate = content[start : i + 1]
                         try:
                             data = json.loads(candidate)
-                            if "tool" in data or "name" in data:
+                            if isinstance(data, dict) and ("tool" in data or "name" in data):
                                 tool_calls.append(self._normalize_tool_call(data))
                         except json.JSONDecodeError:
                             pass
@@ -129,6 +131,9 @@ class AgentLoop:
                 args = json.loads(match.group(2).strip())
             except Exception:
                 args = {"content": match.group(2).strip()}
+            # XML 内容也可能是任意 JSON 标量/数组；执行链路要求参数是 dict
+            if not isinstance(args, dict):
+                args = {"input": args}
             tool_calls.append({"name": tool_name, "arguments": args})
 
         # Deduplicate tool calls to prevent the same call from being matched
@@ -201,6 +206,10 @@ class AgentLoop:
                 args = json.loads(args)
             except Exception:
                 args = {"input": args}
+        # 与 _normalize_native_calls 保持一致：arguments 必须是 dict，
+        # 否则 ToolLoader.validate_args 的 `name not in args` 会抛 TypeError
+        if not isinstance(args, dict):
+            args = {"input": args}
         return {"name": name, "arguments": args}
 
     def _has_tool_calls(self, content: str) -> bool:
