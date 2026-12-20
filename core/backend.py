@@ -5,48 +5,79 @@
 
 import base64
 import json
-import os
 import logging
+import os
 import uuid
-import requests
 from abc import ABC, abstractmethod
-from typing import Generator, List, Dict, Any, Optional
+from collections.abc import Generator
 from dataclasses import dataclass, field
-import ollama
+from typing import Any
 
+import ollama
+import requests
 
 logger = logging.getLogger("backend")
 
 # 通用错误消息, 避免向后端用户泄露内部异常细节
 GENERIC_ERROR_MSG = "后端服务暂时不可用"
 
+# 单轮响应允许的流式工具调用分片最大 index。异常大的 index 会让占位符
+# 分配无限增长，一小段 SSE 载荷就能耗尽客户端内存。
+MAX_STREAMED_TOOL_CALLS = 64
+
+
+def _finish_streamed_calls(slots: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
+    """把跨事件累积的工具调用分片转成完整调用；缺名字的分片视为未完成，不发出。"""
+    finished: list[dict[str, Any]] = []
+    for idx in sorted(slots):
+        slot = slots[idx]
+        name = slot["function"]["name"]
+        if not name:
+            continue
+        raw_args = slot["function"]["arguments"]
+        try:
+            parsed_args = json.loads(raw_args) if raw_args else {}
+        except (json.JSONDecodeError, TypeError):
+            parsed_args = {"input": raw_args}
+        if not isinstance(parsed_args, dict):
+            parsed_args = {"input": parsed_args}
+        finished.append({"id": slot["id"], "function": {"name": name, "arguments": parsed_args}})
+    return finished
+
 
 @dataclass
 class StreamChunk:
     """流式输出块，区分思考内容和正式回复"""
-    thinking: str = ""   # 思考过程内容（可能为空）
-    content: str = ""    # 正式回复内容
+
+    thinking: str = ""  # 思考过程内容（可能为空）
+    content: str = ""  # 正式回复内容
+    # 原生工具调用（Ollama / OpenAI / llama.cpp 的流式 tool_calls）。
+    # 之前流式响应只保留 thinking/content，原生 tool_calls 被静默丢弃，
+    # 导致 AgentLoop 的流式分支永远看不到工具调用。
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
 class ChatMessage:
     """统一消息格式"""
+
     role: str  # system / user / assistant / tool
     content: str = ""
-    images: List[str] = field(default_factory=list)  # base64 编码的图片
-    tool_calls: List[Dict[str, Any]] = field(default_factory=list)
-    tool_call_id: Optional[str] = None
-    thinking: str = ""   # 模型思考过程（仅 assistant 消息）
+    images: list[str] = field(default_factory=list)  # base64 编码的图片
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    tool_call_id: str | None = None
+    thinking: str = ""  # 模型思考过程（仅 assistant 消息）
 
 
 @dataclass
 class ModelInfo:
     """模型信息"""
+
     name: str
     size: int = 0
     parameter_size: str = ""
     format: str = ""
-    families: List[str] = field(default_factory=list)
+    families: list[str] = field(default_factory=list)
     supports_vision: bool = False
     supports_tools: bool = False
 
@@ -81,6 +112,7 @@ class Backend(ABC):
             最后一次重试仍失败时抛出原始异常
         """
         import time
+
         last_exc = None
         for attempt in range(1, self.MAX_RETRIES + 1):
             try:
@@ -99,7 +131,7 @@ class Backend(ABC):
         raise last_exc
 
     @abstractmethod
-    def list_models(self) -> List[ModelInfo]:
+    def list_models(self) -> list[ModelInfo]:
         """获取可用模型列表"""
         pass
 
@@ -107,12 +139,12 @@ class Backend(ABC):
     def chat(
         self,
         model: str,
-        messages: List[ChatMessage],
-        tools: Optional[List[Dict[str, Any]]] = None,
+        messages: list[ChatMessage],
+        tools: list[dict[str, Any]] | None = None,
         stream: bool = True,
         temperature: float = 0.7,
         think: bool = False,
-        **kwargs
+        **kwargs,
     ) -> Generator[StreamChunk, None, None]:
         """
         发起对话
@@ -124,11 +156,11 @@ class Backend(ABC):
     def chat_complete(
         self,
         model: str,
-        messages: List[ChatMessage],
-        tools: Optional[List[Dict[str, Any]]] = None,
+        messages: list[ChatMessage],
+        tools: list[dict[str, Any]] | None = None,
         temperature: float = 0.7,
-        **kwargs
-    ) -> Dict[str, Any]:
+        **kwargs,
+    ) -> dict[str, Any]:
         """
         发起对话，返回完整响应（用于工具调用解析）
         """
@@ -154,20 +186,19 @@ class Backend(ABC):
         """从 base64 编码的图片数据中检测 MIME 类型"""
         try:
             header_bytes = base64.b64decode(img_base64[:8])
-            if header_bytes.startswith(b'\x89PNG'):
+            if header_bytes.startswith(b"\x89PNG"):
                 return "image/png"
-            elif header_bytes.startswith(b'GIF8'):
+            if header_bytes.startswith(b"GIF8"):
                 return "image/gif"
-            elif header_bytes.startswith(b'RIFF') and len(header_bytes) >= 8:
+            if header_bytes.startswith(b"RIFF") and len(header_bytes) >= 8:
                 full_header = base64.b64decode(img_base64[:24])
-                if full_header[8:12] == b'WEBP':
+                if full_header[8:12] == b"WEBP":
                     return "image/webp"
-            elif header_bytes.startswith(b'\xff\xd8\xff'):
+            elif header_bytes.startswith(b"\xff\xd8\xff"):
                 return "image/jpeg"
             return "image/jpeg"
         except Exception:
             return "image/jpeg"
-
 
 
 class OllamaBackend(Backend):
@@ -177,7 +208,7 @@ class OllamaBackend(Backend):
         super().__init__(host, port)
         self.client = ollama.Client(host=f"http://{host}:{port}")
 
-    def list_models(self) -> List[ModelInfo]:
+    def list_models(self) -> list[ModelInfo]:
         models = []
         try:
             response = self.client.list()
@@ -199,7 +230,7 @@ class OllamaBackend(Backend):
             logger.warning("Ollama 获取模型列表失败: %s", e)
         return models
 
-    def _convert_messages(self, messages: List[ChatMessage]) -> List[Dict[str, Any]]:
+    def _convert_messages(self, messages: list[ChatMessage]) -> list[dict[str, Any]]:
         """将内部消息格式转为 ollama 格式"""
         result = []
         for msg in messages:
@@ -216,12 +247,12 @@ class OllamaBackend(Backend):
     def chat(
         self,
         model: str,
-        messages: List[ChatMessage],
-        tools: Optional[List[Dict[str, Any]]] = None,
+        messages: list[ChatMessage],
+        tools: list[dict[str, Any]] | None = None,
         stream: bool = True,
         temperature: float = 0.7,
         think: bool = False,
-        **kwargs
+        **kwargs,
     ) -> Generator[StreamChunk, None, None]:
         ollama_messages = self._convert_messages(messages)
         options = {"temperature": temperature}
@@ -240,8 +271,13 @@ class OllamaBackend(Backend):
                 msg = chunk.get("message", {})
                 thinking_text = msg.get("thinking", "") or ""
                 content_text = msg.get("content", "") or ""
-                if thinking_text or content_text:
-                    yield StreamChunk(thinking=thinking_text, content=content_text)
+                native_calls = msg.get("tool_calls") or []
+                if thinking_text or content_text or native_calls:
+                    yield StreamChunk(
+                        thinking=thinking_text,
+                        content=content_text,
+                        tool_calls=list(native_calls),
+                    )
         except Exception as e:
             # 异常详情记录到日志, 向用户返回通用错误消息
             logger.warning("Ollama 对话失败: %s", e)
@@ -250,12 +286,12 @@ class OllamaBackend(Backend):
     def chat_complete(
         self,
         model: str,
-        messages: List[ChatMessage],
-        tools: Optional[List[Dict[str, Any]]] = None,
+        messages: list[ChatMessage],
+        tools: list[dict[str, Any]] | None = None,
         temperature: float = 0.7,
         think: bool = False,
-        **kwargs
-    ) -> Dict[str, Any]:
+        **kwargs,
+    ) -> dict[str, Any]:
         ollama_messages = self._convert_messages(messages)
         options = {"temperature": temperature}
         options.update(kwargs)
@@ -293,12 +329,14 @@ class OpenAIBackend(Backend):
         if api_key:
             self._headers["Authorization"] = f"Bearer {api_key}"
 
-    def list_models(self) -> List[ModelInfo]:
+    def list_models(self) -> list[ModelInfo]:
         """获取可用模型列表"""
         models = []
         try:
+
             def _fetch_models():
                 return requests.get(f"{self.base_url}/models", headers=self._headers, timeout=30)
+
             resp = self._request_with_retry(_fetch_models)
             if resp.status_code == 200:
                 data = resp.json()
@@ -318,7 +356,7 @@ class OpenAIBackend(Backend):
                 models.append(ModelInfo(name=self.default_model, supports_vision=True, supports_tools=True))
         return models
 
-    def _convert_messages(self, messages: List[ChatMessage]) -> List[Dict[str, Any]]:
+    def _convert_messages(self, messages: list[ChatMessage]) -> list[dict[str, Any]]:
         """将内部消息格式转为 OpenAI 格式"""
         result = []
         for msg in messages:
@@ -332,44 +370,45 @@ class OpenAIBackend(Backend):
                 for img_base64 in msg.images:
                     # 检测实际图片 MIME 类型
                     mime_type = self._detect_image_mime_type(img_base64)
-                    content_list.append({
-                        "type": "image_url",
-                        "image_url": {"url": f"data:{mime_type};base64,{img_base64}"}
-                    })
+                    content_list.append(
+                        {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{img_base64}"}}
+                    )
                 content = content_list
-            
+
             item = {"role": msg.role, "content": content}
-            
+
             # 处理 tool_calls (assistant 消息)
             if msg.tool_calls:
                 openai_tool_calls = []
                 for tc in msg.tool_calls:
-                    openai_tool_calls.append({
-                        "id": tc.get("id", f"call_{uuid.uuid4().hex[:8]}"),
-                        "type": "function",
-                        "function": {
-                            "name": (tc.get("function") or {}).get("name", ""),
-                            "arguments": json.dumps((tc.get("function") or {}).get("arguments", {}))
+                    openai_tool_calls.append(
+                        {
+                            "id": tc.get("id", f"call_{uuid.uuid4().hex[:8]}"),
+                            "type": "function",
+                            "function": {
+                                "name": (tc.get("function") or {}).get("name", ""),
+                                "arguments": json.dumps((tc.get("function") or {}).get("arguments", {})),
+                            },
                         }
-                    })
+                    )
                 item["tool_calls"] = openai_tool_calls
-            
+
             # 处理 tool_call_id (tool 消息)
             if msg.tool_call_id:
                 item["tool_call_id"] = msg.tool_call_id
-            
+
             result.append(item)
         return result
 
     def chat(
         self,
         model: str,
-        messages: List[ChatMessage],
-        tools: Optional[List[Dict[str, Any]]] = None,
+        messages: list[ChatMessage],
+        tools: list[dict[str, Any]] | None = None,
         stream: bool = True,
         temperature: float = 0.7,
         think: bool = False,
-        **kwargs
+        **kwargs,
     ) -> Generator[StreamChunk, None, None]:
         openai_messages = self._convert_messages(messages)
         payload = {
@@ -378,14 +417,15 @@ class OpenAIBackend(Backend):
             "temperature": temperature,
             "stream": True,
         }
-        
+
         # 添加工具定义（OpenAI 格式）
         if tools:
             payload["tools"] = tools
-        
+
         # 系统提示词已在 messages 中处理
-        
+
         try:
+
             def _make_request():
                 return requests.post(
                     f"{self.base_url}/chat/completions",
@@ -394,9 +434,12 @@ class OpenAIBackend(Backend):
                     stream=True,
                     timeout=(10, 60),
                 )
+
             resp = self._request_with_retry(_make_request)
             resp.raise_for_status()
-            
+
+            # 跨 SSE 事件累积：index -> {id, function:{name, arguments}}
+            streamed_calls: dict[int, dict[str, Any]] = {}
             for raw_line in resp.iter_lines():
                 if raw_line:
                     line = raw_line.decode("utf-8")
@@ -410,20 +453,52 @@ class OpenAIBackend(Backend):
                             if not choices:
                                 continue
                             delta = choices[0].get("delta", {})
-                            
+
                             # 处理思考过程（某些模型如 DeepSeek-R1 通过 reasoning_content 返回）
                             thinking_text = delta.get("reasoning_content", "") or ""
                             content_text = delta.get("content", "") or ""
-                            
-                            # 处理工具调用
-                            if "tool_calls" in delta and delta["tool_calls"]:
-                                # 工具调用通常在 content 为空时出现，这里不做特殊流式处理
-                                pass
-                            
+
+                            # 处理工具调用：分片跨多个 SSE 事件到达，必须在
+                            # 整个循环外累积，等调用完整才发给 AgentLoop.run。
+                            tc_deltas = delta.get("tool_calls") or []
+                            for tc_delta in tc_deltas:
+                                tc = tc_delta if isinstance(tc_delta, dict) else {}
+                                idx = tc.get("index", 0)
+                                # 恶意/异常的巨大 index 会让占位符分配耗尽内存
+                                if (
+                                    not isinstance(idx, int)
+                                    or isinstance(idx, bool)
+                                    or idx < 0
+                                    or idx > MAX_STREAMED_TOOL_CALLS
+                                ):
+                                    logger.warning("忽略非法的流式工具调用 index: %r", idx)
+                                    continue
+                                slot = streamed_calls.setdefault(
+                                    idx, {"id": "", "function": {"name": "", "arguments": ""}}
+                                )
+                                if tc.get("id"):
+                                    slot["id"] = tc["id"]
+                                fn = tc.get("function") or {}
+                                if fn.get("name"):
+                                    slot["function"]["name"] += fn["name"]
+                                if fn.get("arguments"):
+                                    slot["function"]["arguments"] += fn["arguments"]
+
                             if thinking_text or content_text:
                                 yield StreamChunk(thinking=thinking_text, content=content_text)
+
+                            # finish_reason 出现表示本轮工具调用分片结束
+                            if choices[0].get("finish_reason"):
+                                finished_calls = _finish_streamed_calls(streamed_calls)
+                                if finished_calls:
+                                    yield StreamChunk(tool_calls=finished_calls)
+                                streamed_calls = {}
                         except json.JSONDecodeError:
                             pass
+            # 部分服务端不发 finish_reason 直接结束流，仍要补齐未发出的完整调用
+            finished_calls = _finish_streamed_calls(streamed_calls)
+            if finished_calls:
+                yield StreamChunk(tool_calls=finished_calls)
         except Exception as e:
             logger.warning("OpenAI API 对话失败：%s", e)
             yield StreamChunk(content=f"\n[错误] {GENERIC_ERROR_MSG}\n")
@@ -431,12 +506,12 @@ class OpenAIBackend(Backend):
     def chat_complete(
         self,
         model: str,
-        messages: List[ChatMessage],
-        tools: Optional[List[Dict[str, Any]]] = None,
+        messages: list[ChatMessage],
+        tools: list[dict[str, Any]] | None = None,
         temperature: float = 0.7,
         think: bool = False,
-        **kwargs
-    ) -> Dict[str, Any]:
+        **kwargs,
+    ) -> dict[str, Any]:
         openai_messages = self._convert_messages(messages)
         payload = {
             "model": model,
@@ -444,11 +519,12 @@ class OpenAIBackend(Backend):
             "temperature": temperature,
             "stream": False,
         }
-        
+
         if tools:
             payload["tools"] = tools
-        
+
         try:
+
             def _make_request():
                 return requests.post(
                     f"{self.base_url}/chat/completions",
@@ -456,6 +532,7 @@ class OpenAIBackend(Backend):
                     json=payload,
                     timeout=(10, 60),
                 )
+
             resp = self._request_with_retry(_make_request)
             resp.raise_for_status()
             result = resp.json()
@@ -463,7 +540,17 @@ class OpenAIBackend(Backend):
             # OpenAI 返回：{"choices": [{"message": {...}}]}
             # AgentLoop 期望：{"message": {...}}
             if "choices" in result and len(result["choices"]) > 0:
-                msg = result["choices"][0].get("message", {})
+                msg = dict(result["choices"][0].get("message", {}))
+                # OpenAI 协议中 function.arguments 是 JSON 字符串，
+                # 而 AgentLoop / ToolLoader 需要字典，否则 func(**arguments) 会抛 TypeError。
+                for tc in msg.get("tool_calls") or []:
+                    fn = tc.get("function") or {}
+                    args = fn.get("arguments")
+                    if isinstance(args, str):
+                        try:
+                            fn["arguments"] = json.loads(args) if args else {}
+                        except (json.JSONDecodeError, TypeError):
+                            fn["arguments"] = {"input": args}
                 return {"message": msg}
             return result
         except Exception as e:
@@ -481,18 +568,16 @@ class LlamaCppBackend(Backend):
         super().__init__(host, port)
         self.base_url = f"http://{host}:{port}"
 
-    def list_models(self) -> List[ModelInfo]:
+    def list_models(self) -> list[ModelInfo]:
         """llama.cpp server 通常只运行一个模型"""
         models = []
         try:
             resp = requests.get(f"{self.base_url}/props", timeout=30)
             if resp.status_code == 200:
                 data = resp.json()
-                info = ModelInfo(
-                    name=(data.get("default_generation_settings") or {}).get("model", "llama.cpp-model")
-                )
+                info = ModelInfo(name=(data.get("default_generation_settings") or {}).get("model", "llama.cpp-model"))
                 info.supports_vision = False  # llama.cpp 原生 server 不支持多模态
-                info.supports_tools = False   # 原生 HTTP 接口不支持工具调用
+                info.supports_tools = False  # 原生 HTTP 接口不支持工具调用
                 models.append(info)
         except Exception as e:
             # 异常详情记录到日志, 不直接暴露给用户
@@ -501,7 +586,7 @@ class LlamaCppBackend(Backend):
             models.append(ModelInfo(name="llama.cpp-model", supports_vision=False, supports_tools=False))
         return models
 
-    def _convert_messages(self, messages: List[ChatMessage]) -> List[Dict[str, Any]]:
+    def _convert_messages(self, messages: list[ChatMessage]) -> list[dict[str, Any]]:
         """转为 llama.cpp 的 chat completion 格式"""
         result = []
         for msg in messages:
@@ -512,7 +597,7 @@ class LlamaCppBackend(Backend):
             result.append(item)
         return result
 
-    def _build_prompt(self, messages: List[ChatMessage]) -> str:
+    def _build_prompt(self, messages: list[ChatMessage]) -> str:
         """将消息列表拼接为纯文本 prompt（用于 /completion 接口）"""
         parts = []
         for msg in messages:
@@ -530,12 +615,12 @@ class LlamaCppBackend(Backend):
     def chat(
         self,
         model: str,
-        messages: List[ChatMessage],
-        tools: Optional[List[Dict[str, Any]]] = None,
+        messages: list[ChatMessage],
+        tools: list[dict[str, Any]] | None = None,
         stream: bool = True,
         temperature: float = 0.7,
         think: bool = False,
-        **kwargs
+        **kwargs,
     ) -> Generator[StreamChunk, None, None]:
         # llama.cpp HTTP server 使用 /completion 或 /v1/chat/completions
         # 优先尝试 chat completions 格式
@@ -559,8 +644,10 @@ class LlamaCppBackend(Backend):
                 f"{self.base_url}/v1/chat/completions",
                 json=payload,
                 stream=True,
-                    timeout=(10, 60),
+                timeout=(10, 60),
             )
+            # 与 OpenAIBackend 一样：分片跨事件累积，只在完整时发一次
+            streamed_calls: dict[int, dict[str, Any]] = {}
             for raw_line in resp.iter_lines():
                 if raw_line:
                     line = raw_line.decode("utf-8")
@@ -575,16 +662,45 @@ class LlamaCppBackend(Backend):
                                 continue
                             delta = choices[0].get("delta", {})
                             content = delta.get("content", "")
+                            for tc_delta in delta.get("tool_calls") or []:
+                                tc = tc_delta if isinstance(tc_delta, dict) else {}
+                                idx = tc.get("index", 0)
+                                if (
+                                    not isinstance(idx, int)
+                                    or isinstance(idx, bool)
+                                    or idx < 0
+                                    or idx > MAX_STREAMED_TOOL_CALLS
+                                ):
+                                    logger.warning("忽略非法的流式工具调用 index: %r", idx)
+                                    continue
+                                slot = streamed_calls.setdefault(
+                                    idx, {"id": "", "function": {"name": "", "arguments": ""}}
+                                )
+                                if tc.get("id"):
+                                    slot["id"] = tc["id"]
+                                fn = tc.get("function") or {}
+                                if fn.get("name"):
+                                    slot["function"]["name"] += fn["name"]
+                                if fn.get("arguments"):
+                                    slot["function"]["arguments"] += fn["arguments"]
                             if content:
                                 yield StreamChunk(content=content)
+                            if choices[0].get("finish_reason"):
+                                finished_calls = _finish_streamed_calls(streamed_calls)
+                                if finished_calls:
+                                    yield StreamChunk(tool_calls=finished_calls)
+                                streamed_calls = {}
                         except json.JSONDecodeError:
                             pass
+            finished_calls = _finish_streamed_calls(streamed_calls)
+            if finished_calls:
+                yield StreamChunk(tool_calls=finished_calls)
         except Exception:
             # 降级到 /completion 接口
             yield from self._fallback_completion(messages, temperature, **kwargs)
 
     def _fallback_completion(
-        self, messages: List[ChatMessage], temperature: float, **kwargs
+        self, messages: list[ChatMessage], temperature: float, **kwargs
     ) -> Generator[StreamChunk, None, None]:
         """使用 /completion 接口作为降级方案"""
         prompt = self._build_prompt(messages)
@@ -598,7 +714,7 @@ class LlamaCppBackend(Backend):
                 f"{self.base_url}/completion",
                 json=payload,
                 stream=True,
-                    timeout=(10, 60),
+                timeout=(10, 60),
             )
             for raw_line in resp.iter_lines():
                 if raw_line:
@@ -628,11 +744,11 @@ class LlamaCppBackend(Backend):
     def chat_complete(
         self,
         model: str,
-        messages: List[ChatMessage],
-        tools: Optional[List[Dict[str, Any]]] = None,
+        messages: list[ChatMessage],
+        tools: list[dict[str, Any]] | None = None,
         temperature: float = 0.7,
-        **kwargs
-    ) -> Dict[str, Any]:
+        **kwargs,
+    ) -> dict[str, Any]:
         chat_messages = self._convert_messages(messages)
         payload = {
             "messages": chat_messages,
@@ -651,15 +767,29 @@ class LlamaCppBackend(Backend):
             resp = requests.post(
                 f"{self.base_url}/v1/chat/completions",
                 json=payload,
-                    timeout=(10, 60),
+                timeout=(10, 60),
             )
-            return resp.json()
+            data = resp.json()
+            # llama.cpp 的 /v1/chat/completions 返回 OpenAI 格式 {"choices":[{"message":...}]}，
+            # AgentLoop.run 的非流式分支读的是 response["message"]，需要统一规范化。
+            if data.get("choices"):
+                msg = dict(data["choices"][0].get("message", {}))
+                for tc in msg.get("tool_calls") or []:
+                    fn = tc.get("function") or {}
+                    args = fn.get("arguments")
+                    if isinstance(args, str):
+                        try:
+                            fn["arguments"] = json.loads(args) if args else {}
+                        except (json.JSONDecodeError, TypeError):
+                            fn["arguments"] = {"input": args}
+                return {"message": msg}
+            return data
         except Exception as e:
             # 异常详情记录到日志, 向用户返回通用错误消息
             logger.warning("llama.cpp 请求失败: %s", e)
             return {"error": GENERIC_ERROR_MSG}
 
-    def _tools_to_prompt(self, tools: List[Dict[str, Any]]) -> str:
+    def _tools_to_prompt(self, tools: list[dict[str, Any]]) -> str:
         """将工具定义转为 prompt 文本（llama.cpp 原生不支持工具调用时的降级方案）"""
         lines = ["你可以使用以下工具:"]
         for tool in tools:

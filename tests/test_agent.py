@@ -8,7 +8,6 @@
 """
 
 import sys
-import os
 from pathlib import Path
 
 # 将项目根目录加入 sys.path
@@ -22,6 +21,7 @@ import pytest
 # ---------------------------------------------------------------------------
 class MockBackend:
     """模拟后端"""
+
     def __init__(self):
         self.host = "localhost"
         self.port = 11434
@@ -35,6 +35,7 @@ class MockBackend:
 
 class MockConversation:
     """模拟对话"""
+
     def __init__(self):
         self.messages = []
 
@@ -50,6 +51,7 @@ class MockConversation:
 
 class MockToolLoader:
     """模拟工具加载器"""
+
     def get_tool_definitions(self):
         return []
 
@@ -60,6 +62,7 @@ class MockToolLoader:
 def _make_agent():
     """构造测试用 AgentLoop 实例"""
     from core.agent import AgentLoop
+
     return AgentLoop(
         backend=MockBackend(),
         conversation=MockConversation(),
@@ -90,12 +93,14 @@ class TestExtractToolCalls:
         calls = agent._extract_tool_calls(content)
         assert len(calls) == 0
 
-    def test_inline_json_not_supported(self):
-        """普通文本中的内联 JSON (非代码块) 不应被提取, 避免误判"""
+    def test_inline_json_supported(self):
+        """内联 JSON 是文档与 docstring 声明的受支持格式（JSON/XML/代码块）"""
         agent = _make_agent()
         content = '请调用 {"tool": "web_search", "parameters": {"query": "test"}} 搜索'
         calls = agent._extract_tool_calls(content)
-        assert len(calls) == 0
+        assert len(calls) == 1
+        assert calls[0]["name"] == "web_search"
+        assert calls[0]["arguments"]["query"] == "test"
 
     def test_xml_format(self):
         """XML 格式工具调用"""
@@ -142,10 +147,7 @@ class TestNormalizeToolCall:
 
     def test_function_nested(self):
         agent = _make_agent()
-        result = agent._normalize_tool_call({
-            "function": {"name": "nested_tool"},
-            "params": {"a": 1}
-        })
+        result = agent._normalize_tool_call({"function": {"name": "nested_tool"}, "params": {"a": 1}})
         assert result["name"] == "nested_tool"
         assert result["arguments"] == {"a": 1}
 
@@ -186,6 +188,7 @@ class TestNotifyStep:
 
     def test_callback_invoked(self):
         from core.agent import AgentStep
+
         agent = _make_agent()
         received = []
         agent.add_step_callback(lambda step: received.append(step))
@@ -196,6 +199,7 @@ class TestNotifyStep:
     def test_callback_error_handled(self):
         """回调异常不应中断主流程"""
         from core.agent import AgentStep
+
         agent = _make_agent()
 
         def bad_callback(step):

@@ -4,15 +4,15 @@
 """
 
 import json
-import re
 import logging
-from typing import List, Dict, Any, Optional, Generator, Callable
+import re
+from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
+from typing import Any
 
-from .backend import Backend, ChatMessage, StreamChunk
+from .backend import Backend, StreamChunk
 from .conversation import Conversation
 from .tools.loader import ToolLoader
-
 
 logger = logging.getLogger("agent")
 
@@ -20,10 +20,11 @@ logger = logging.getLogger("agent")
 @dataclass
 class AgentStep:
     """智能体执行步骤"""
+
     step_type: str  # "think" / "tool_call" / "tool_result" / "respond"
     content: str = ""
     tool_name: str = ""
-    tool_args: Dict[str, Any] = field(default_factory=dict)
+    tool_args: dict[str, Any] = field(default_factory=dict)
     tool_result: Any = None
     tool_error: str = ""
 
@@ -51,7 +52,7 @@ class AgentLoop:
         self.max_iterations = max_iterations
         self.temperature = temperature
         self.think = think
-        self.step_callbacks: List[Callable[[AgentStep], None]] = []
+        self.step_callbacks: list[Callable[[AgentStep], None]] = []
 
     def add_step_callback(self, callback: Callable[[AgentStep], None]) -> None:
         """添加步骤回调，用于界面更新"""
@@ -63,10 +64,9 @@ class AgentLoop:
             try:
                 cb(step)
             except Exception as e:
-                logger.warning("步骤回调执行失败 (step_type=%s, tool=%s): %s",
-                               step.step_type, step.tool_name, e)
+                logger.warning("步骤回调执行失败 (step_type=%s, tool=%s): %s", step.step_type, step.tool_name, e)
 
-    def _extract_tool_calls(self, content: str) -> List[Dict[str, Any]]:
+    def _extract_tool_calls(self, content: str) -> list[dict[str, Any]]:
         """
         从模型回复中提取工具调用
         支持多种格式：
@@ -78,7 +78,7 @@ class AgentLoop:
         tool_calls = []
 
         # 尝试匹配 Markdown 代码块中的 JSON
-        code_block_pattern = r'```(?:json|tool)?\s*\n(.*?)\n```'
+        code_block_pattern = r"```(?:json|tool)?\s*\n(.*?)\n```"
         for match in re.finditer(code_block_pattern, content, re.DOTALL):
             try:
                 data = json.loads(match.group(1).strip())
@@ -93,13 +93,25 @@ class AgentLoop:
             start = m.start()
             depth = 0
             i = start
+            in_string = False
+            escaped = False
             while i < len(content):
-                if content[i] == '{':
+                c = content[i]
+                if in_string:
+                    if escaped:
+                        escaped = False
+                    elif c == "\\":
+                        escaped = True
+                    elif c == '"':
+                        in_string = False
+                elif c == '"':
+                    in_string = True
+                elif c == "{":
                     depth += 1
-                elif content[i] == '}':
+                elif c == "}":
                     depth -= 1
                     if depth == 0:
-                        candidate = content[start:i + 1]
+                        candidate = content[start : i + 1]
                         try:
                             data = json.loads(candidate)
                             if "tool" in data or "name" in data:
@@ -124,13 +136,63 @@ class AgentLoop:
         seen = set()
         unique_calls = []
         for tc in tool_calls:
-            key = (tc.get("name", ""), str(sorted(tc.get("arguments", {}).items())))
+            key = (tc.get("name", ""), self._canonical_args(tc.get("arguments", {})))
             if key not in seen:
                 seen.add(key)
                 unique_calls.append(tc)
         return unique_calls
 
-    def _normalize_tool_call(self, data: Dict[str, Any]) -> Dict[str, Any]:
+    @staticmethod
+    def _canonical_args(value):
+        """递归规范化嵌套参数，使键顺序不同但语义相同的调用得到同一个去重键。"""
+        if isinstance(value, dict):
+            return tuple(sorted((str(k), AgentLoop._canonical_args(v)) for k, v in value.items()))
+        if isinstance(value, (list, tuple)):
+            return tuple(AgentLoop._canonical_args(v) for v in value)
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            return (type(value).__name__, value)
+        return (type(value).__name__, repr(value))
+
+    @staticmethod
+    def _history_tool_calls(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """执行格式 -> 消息历史用的 function 格式（OpenAI/Ollama 均可识别）。"""
+        return [
+            {
+                "id": c.get("id", ""),
+                "type": "function",
+                "function": {"name": c.get("name", ""), "arguments": c.get("arguments", {})},
+            }
+            for c in calls
+            if c.get("name")
+        ]
+
+    @staticmethod
+    def _normalize_native_calls(calls: list[Any]) -> list[dict[str, Any]]:
+        """把后端的原生 tool_calls（dict 或 ollama Message.ToolCall 对象）统一成执行格式"""
+        normalized = []
+        for call in calls:
+            if isinstance(call, dict):
+                fn = call.get("function") or {}
+                name = fn.get("name", "") or call.get("name", "")
+                args = fn.get("arguments", call.get("arguments", {}))
+                call_id = call.get("id", "")
+            else:
+                fn = getattr(call, "function", None)
+                name = getattr(fn, "name", "") or ""
+                args = getattr(fn, "arguments", {}) or {}
+                call_id = getattr(call, "id", "") or ""
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args) if args else {}
+                except (json.JSONDecodeError, TypeError):
+                    args = {"input": args}
+            if not isinstance(args, dict):
+                args = {"input": args}
+            if name:
+                normalized.append({"id": call_id, "name": name, "arguments": args})
+        return normalized
+
+    def _normalize_tool_call(self, data: dict[str, Any]) -> dict[str, Any]:
         """规范化工具调用格式"""
         name = data.get("tool") or data.get("name") or (data.get("function") or {}).get("name", "")
         args = data.get("parameters") or data.get("arguments") or data.get("params") or {}
@@ -148,7 +210,7 @@ class AgentLoop:
     def run(
         self,
         user_input: str,
-        images: Optional[List[str]] = None,
+        images: list[str] | None = None,
         stream: bool = True,
     ) -> Generator[StreamChunk, None, None]:
         """
@@ -172,6 +234,7 @@ class AgentLoop:
                 # 流式输出: 逐字产生回复
                 full_response = ""
                 full_thinking = ""
+                native_tool_calls = []
                 in_thinking = False
 
                 for chunk in self.backend.chat(
@@ -194,11 +257,27 @@ class AgentLoop:
                         if in_thinking:
                             in_thinking = False
                         yield StreamChunk(content=chunk.content)
+                    # 收集后端原生的流式工具调用（此前被丢弃，流式模式工具调用全部失效）
+                    if chunk.tool_calls:
+                        native_tool_calls.extend(self._normalize_native_calls(chunk.tool_calls))
 
                 # 从流式输出文本中提取工具调用 (不再发起非流式重请求)
                 tool_calls = self._extract_tool_calls(full_response)
+                # 原生调用优先；文本调用作为无法产生原生 tool_calls 的后端的降级方案
+                if native_tool_calls:
+                    # 原生 tool_calls 是模型的正式调用通道，文本提取只是没有
+                    # 原生能力的后端的降级方案。两者并存时必须只执行原生调用，
+                    # 否则提示词注入进文本里的伪调用也会被一并执行。
+                    tool_calls = native_tool_calls
 
-                self.conversation.add_message("assistant", full_response, thinking=full_thinking)
+                # assistant 轮次必须带上原生 tool_calls，否则 OpenAI 兼容端点
+                # 收到只有 tool_call_id 的 tool 回复时会拒绝历史/丢失调用上下文。
+                self.conversation.add_message(
+                    "assistant",
+                    full_response,
+                    thinking=full_thinking,
+                    tool_calls=self._history_tool_calls(tool_calls),
+                )
 
                 if not tool_calls:
                     # 没有工具调用，对话结束
@@ -208,13 +287,23 @@ class AgentLoop:
                 for tc in tool_calls:
                     tool_text = f"\n[工具调用] {tc['name']}: {json.dumps(tc['arguments'], ensure_ascii=False)}\n"
                     yield StreamChunk(content=tool_text)
-                    self._notify_step(AgentStep(
-                        step_type="tool_call",
-                        tool_name=tc["name"],
-                        tool_args=tc["arguments"],
-                    ))
+                    self._notify_step(
+                        AgentStep(
+                            step_type="tool_call",
+                            tool_name=tc["name"],
+                            tool_args=tc["arguments"],
+                        )
+                    )
 
                     result = self.tool_loader.execute(tc["name"], tc["arguments"])
+                    # 副作用已发生：必须在 yield 之前落历史。若消费者在工具结果
+                    # chunk 处停止迭代，后续回合仍能知道该操作已执行过。
+                    self.conversation.add_message(
+                        "tool",
+                        json.dumps(result, ensure_ascii=False),
+                        tool_call_id=tc.get("id", ""),
+                        name=tc["name"],
+                    )
 
                     if result["success"]:
                         output = result["output"]
@@ -226,25 +315,22 @@ class AgentLoop:
                             except (TypeError, ValueError):
                                 result_text = str(output)
                         yield StreamChunk(content=f"[工具结果] {result_text}\n")
-                        self._notify_step(AgentStep(
-                            step_type="tool_result",
-                            tool_name=tc["name"],
-                            tool_result=result["output"],
-                        ))
+                        self._notify_step(
+                            AgentStep(
+                                step_type="tool_result",
+                                tool_name=tc["name"],
+                                tool_result=result["output"],
+                            )
+                        )
                     else:
                         yield StreamChunk(content=f"[工具错误] {result['error']}\n")
-                        self._notify_step(AgentStep(
-                            step_type="tool_result",
-                            tool_name=tc["name"],
-                            tool_error=result["error"],
-                        ))
-
-                    # 添加工具结果到对话
-                    self.conversation.add_message(
-                        "tool",
-                        json.dumps(result, ensure_ascii=False),
-                        tool_call_id=tc.get("id", ""), name=tc["name"]
-                    )
+                        self._notify_step(
+                            AgentStep(
+                                step_type="tool_result",
+                                tool_name=tc["name"],
+                                tool_error=result["error"],
+                            )
+                        )
 
             else:
                 # 非流式（后续迭代或不需要流式）
@@ -267,7 +353,17 @@ class AgentLoop:
                 thinking_content = msg.get("thinking", "")
                 native_tool_calls = msg.get("tool_calls", [])
 
-                self.conversation.add_message("assistant", content, thinking=thinking_content)
+                # 先算好工具调用，才能把原生 tool_calls 一并写进 assistant 历史
+                tool_calls = self._normalize_native_calls(native_tool_calls)
+                if not tool_calls:
+                    tool_calls = self._extract_tool_calls(content)
+
+                self.conversation.add_message(
+                    "assistant",
+                    content,
+                    thinking=thinking_content,
+                    tool_calls=self._history_tool_calls(tool_calls),
+                )
 
                 # 输出思考内容
                 if thinking_content:
@@ -281,29 +377,13 @@ class AgentLoop:
                 if not native_tool_calls and not self._has_tool_calls(content):
                     break
 
-                # 提取工具调用
-                tool_calls = []
-                for tc in native_tool_calls:
-                    func = tc.get("function", {})
-                    tool_calls.append({
-                        "id": tc.get("id", ""),
-                        "name": func.get("name", ""),
-                        "arguments": func.get("arguments", {}),
-                    })
-                if not tool_calls:
-                    tool_calls = self._extract_tool_calls(content)
-
                 for tc in tool_calls:
                     yield StreamChunk(content=f"\n[工具调用] {tc['name']}\n")
                     result = self.tool_loader.execute(tc["name"], tc["arguments"])
                     result_text = json.dumps(result, ensure_ascii=False)
+                    # 副作用已发生，先在 yield 之前落历史
+                    self.conversation.add_message("tool", result_text, tool_call_id=tc.get("id", ""), name=tc["name"])
                     yield StreamChunk(content=f"[工具结果] {result_text}\n")
-
-                    self.conversation.add_message(
-                        "tool",
-                        result_text,
-                        tool_call_id=tc.get("id", ""), name=tc["name"]
-                    )
 
         if iteration >= self.max_iterations:
             yield StreamChunk(content="\n[系统] 已达到最大迭代次数，对话终止。\n")

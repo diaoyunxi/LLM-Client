@@ -3,15 +3,15 @@
 扫描目录、加载外置工具、执行工具调用
 """
 
+import importlib.util
 import logging
 import os
 import sys
-import json
 import uuid
-import importlib.util
-from typing import Dict, List, Any, Optional, Callable
-from .parser import ToolDefinition, parse_tool_from_file
+from collections.abc import Callable
+from typing import Any
 
+from .parser import ToolDefinition, parse_tool_from_file
 
 logger = logging.getLogger("tool_loader")
 
@@ -19,11 +19,11 @@ logger = logging.getLogger("tool_loader")
 class ToolLoader:
     """工具加载器"""
 
-    def __init__(self, tools_dirs: List[str] = None):
+    def __init__(self, tools_dirs: list[str] | None = None):
         self.tools_dirs = tools_dirs or []
-        self.tools: Dict[str, ToolDefinition] = {}
-        self._functions: Dict[str, Callable] = {}
-        self._modules: Dict[str, Any] = {}
+        self.tools: dict[str, ToolDefinition] = {}
+        self._functions: dict[str, Callable] = {}
+        self._modules: dict[str, Any] = {}
 
     def add_tools_dir(self, directory: str) -> None:
         """添加工具目录"""
@@ -40,7 +40,7 @@ class ToolLoader:
             if not os.path.isdir(directory):
                 continue
             for filename in os.listdir(directory):
-                if not filename.endswith('.py') or filename.startswith('_'):
+                if not filename.endswith(".py") or filename.startswith("_"):
                     continue
                 filepath = os.path.join(directory, filename)
                 if self.load_tool(filepath):
@@ -80,15 +80,15 @@ class ToolLoader:
             logger.error("加载工具失败 %s: %s", filepath, e)
             return False
 
-    def get_tool_definitions(self) -> List[Dict[str, Any]]:
+    def get_tool_definitions(self) -> list[dict[str, Any]]:
         """获取所有工具的 Ollama 格式定义"""
         return [tool.to_ollama_format() for tool in self.tools.values()]
 
-    def get_tool(self, name: str) -> Optional[ToolDefinition]:
+    def get_tool(self, name: str) -> ToolDefinition | None:
         """获取工具定义"""
         return self.tools.get(name)
 
-    def execute(self, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    def execute(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         """
         执行工具调用
         返回标准格式的结果字典
@@ -141,7 +141,7 @@ class ToolLoader:
         if name in self.tools:
             # 先记录模块名以便清理 sys.modules
             old_module = self._modules.get(name)
-            old_module_name = getattr(old_module, '__name__', None) if old_module else None
+            old_module_name = getattr(old_module, "__name__", None) if old_module else None
             self.tools.pop(name, None)
             self._functions.pop(name, None)
             self._modules.pop(name, None)
