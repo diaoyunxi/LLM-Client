@@ -385,5 +385,7 @@ class AgentLoop:
                     self.conversation.add_message("tool", result_text, tool_call_id=tc.get("id", ""), name=tc["name"])
                     yield StreamChunk(content=f"[工具结果] {result_text}\n")
 
-        if iteration >= self.max_iterations:
+        else:
+            # while 的 else 分支仅在循环条件耗尽时执行；正常 break（没有工具
+            # 调用或后端报错）时不该再告诉用户「已达到最大迭代次数」。
             yield StreamChunk(content="\n[系统] 已达到最大迭代次数，对话终止。\n")
