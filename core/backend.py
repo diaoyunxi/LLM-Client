@@ -21,6 +21,29 @@ logger = logging.getLogger("backend")
 # 通用错误消息, 避免向后端用户泄露内部异常细节
 GENERIC_ERROR_MSG = "后端服务暂时不可用"
 
+# 单轮响应允许的流式工具调用分片最大 index。异常大的 index 会让占位符
+# 分配无限增长，一小段 SSE 载荷就能耗尽客户端内存。
+MAX_STREAMED_TOOL_CALLS = 64
+
+
+def _finish_streamed_calls(slots: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
+    """把跨事件累积的工具调用分片转成完整调用；缺名字的分片视为未完成，不发出。"""
+    finished: list[dict[str, Any]] = []
+    for idx in sorted(slots):
+        slot = slots[idx]
+        name = slot["function"]["name"]
+        if not name:
+            continue
+        raw_args = slot["function"]["arguments"]
+        try:
+            parsed_args = json.loads(raw_args) if raw_args else {}
+        except (json.JSONDecodeError, TypeError):
+            parsed_args = {"input": raw_args}
+        if not isinstance(parsed_args, dict):
+            parsed_args = {"input": parsed_args}
+        finished.append({"id": slot["id"], "function": {"name": name, "arguments": parsed_args}})
+    return finished
+
 
 @dataclass
 class StreamChunk:
@@ -415,6 +438,8 @@ class OpenAIBackend(Backend):
             resp = self._request_with_retry(_make_request)
             resp.raise_for_status()
 
+            # 跨 SSE 事件累积：index -> {id, function:{name, arguments}}
+            streamed_calls: dict[int, dict[str, Any]] = {}
             for raw_line in resp.iter_lines():
                 if raw_line:
                     line = raw_line.decode("utf-8")
@@ -433,16 +458,24 @@ class OpenAIBackend(Backend):
                             thinking_text = delta.get("reasoning_content", "") or ""
                             content_text = delta.get("content", "") or ""
 
-                            # 处理工具调用：OpenAI 流式的 tool_calls 会分片到达，
-                            # function.arguments 是逐段拼接的 JSON 字符串，需要在循环外累积。
+                            # 处理工具调用：分片跨多个 SSE 事件到达，必须在
+                            # 整个循环外累积，等调用完整才发给 AgentLoop.run。
                             tc_deltas = delta.get("tool_calls") or []
-                            streamed_calls = []
                             for tc_delta in tc_deltas:
                                 tc = tc_delta if isinstance(tc_delta, dict) else {}
                                 idx = tc.get("index", 0)
-                                while len(streamed_calls) <= idx:
-                                    streamed_calls.append({"id": "", "function": {"name": "", "arguments": ""}})
-                                slot = streamed_calls[idx]
+                                # 恶意/异常的巨大 index 会让占位符分配耗尽内存
+                                if (
+                                    not isinstance(idx, int)
+                                    or isinstance(idx, bool)
+                                    or idx < 0
+                                    or idx > MAX_STREAMED_TOOL_CALLS
+                                ):
+                                    logger.warning("忽略非法的流式工具调用 index: %r", idx)
+                                    continue
+                                slot = streamed_calls.setdefault(
+                                    idx, {"id": "", "function": {"name": "", "arguments": ""}}
+                                )
                                 if tc.get("id"):
                                     slot["id"] = tc["id"]
                                 fn = tc.get("function") or {}
@@ -450,29 +483,22 @@ class OpenAIBackend(Backend):
                                     slot["function"]["name"] += fn["name"]
                                 if fn.get("arguments"):
                                     slot["function"]["arguments"] += fn["arguments"]
-                                slot["type"] = "function"
-                            finished_calls = []
-                            for slot in streamed_calls:
-                                raw_args = slot["function"]["arguments"]
-                                try:
-                                    parsed_args = json.loads(raw_args) if raw_args else {}
-                                except (json.JSONDecodeError, TypeError):
-                                    parsed_args = {"input": raw_args}
-                                finished_calls.append(
-                                    {
-                                        "id": slot["id"],
-                                        "function": {"name": slot["function"]["name"], "arguments": parsed_args},
-                                    }
-                                )
 
-                            if thinking_text or content_text or finished_calls:
-                                yield StreamChunk(
-                                    thinking=thinking_text,
-                                    content=content_text,
-                                    tool_calls=finished_calls,
-                                )
+                            if thinking_text or content_text:
+                                yield StreamChunk(thinking=thinking_text, content=content_text)
+
+                            # finish_reason 出现表示本轮工具调用分片结束
+                            if choices[0].get("finish_reason"):
+                                finished_calls = _finish_streamed_calls(streamed_calls)
+                                if finished_calls:
+                                    yield StreamChunk(tool_calls=finished_calls)
+                                streamed_calls = {}
                         except json.JSONDecodeError:
                             pass
+            # 部分服务端不发 finish_reason 直接结束流，仍要补齐未发出的完整调用
+            finished_calls = _finish_streamed_calls(streamed_calls)
+            if finished_calls:
+                yield StreamChunk(tool_calls=finished_calls)
         except Exception as e:
             logger.warning("OpenAI API 对话失败：%s", e)
             yield StreamChunk(content=f"\n[错误] {GENERIC_ERROR_MSG}\n")
@@ -620,6 +646,8 @@ class LlamaCppBackend(Backend):
                 stream=True,
                 timeout=(10, 60),
             )
+            # 与 OpenAIBackend 一样：分片跨事件累积，只在完整时发一次
+            streamed_calls: dict[int, dict[str, Any]] = {}
             for raw_line in resp.iter_lines():
                 if raw_line:
                     line = raw_line.decode("utf-8")
@@ -634,11 +662,39 @@ class LlamaCppBackend(Backend):
                                 continue
                             delta = choices[0].get("delta", {})
                             content = delta.get("content", "")
-                            native_calls = delta.get("tool_calls") or []
-                            if content or native_calls:
-                                yield StreamChunk(content=content, tool_calls=list(native_calls))
+                            for tc_delta in delta.get("tool_calls") or []:
+                                tc = tc_delta if isinstance(tc_delta, dict) else {}
+                                idx = tc.get("index", 0)
+                                if (
+                                    not isinstance(idx, int)
+                                    or isinstance(idx, bool)
+                                    or idx < 0
+                                    or idx > MAX_STREAMED_TOOL_CALLS
+                                ):
+                                    logger.warning("忽略非法的流式工具调用 index: %r", idx)
+                                    continue
+                                slot = streamed_calls.setdefault(
+                                    idx, {"id": "", "function": {"name": "", "arguments": ""}}
+                                )
+                                if tc.get("id"):
+                                    slot["id"] = tc["id"]
+                                fn = tc.get("function") or {}
+                                if fn.get("name"):
+                                    slot["function"]["name"] += fn["name"]
+                                if fn.get("arguments"):
+                                    slot["function"]["arguments"] += fn["arguments"]
+                            if content:
+                                yield StreamChunk(content=content)
+                            if choices[0].get("finish_reason"):
+                                finished_calls = _finish_streamed_calls(streamed_calls)
+                                if finished_calls:
+                                    yield StreamChunk(tool_calls=finished_calls)
+                                streamed_calls = {}
                         except json.JSONDecodeError:
                             pass
+            finished_calls = _finish_streamed_calls(streamed_calls)
+            if finished_calls:
+                yield StreamChunk(tool_calls=finished_calls)
         except Exception:
             # 降级到 /completion 接口
             yield from self._fallback_completion(messages, temperature, **kwargs)

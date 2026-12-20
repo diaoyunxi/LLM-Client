@@ -98,19 +98,41 @@ class ToolDefinition:
 
 
 def _parse_default(raw: str, param_type: str):
-    """按参数类型把注释里的 default 文本转成真正的 JSON 值"""
+    """按参数类型把注释里的 default 文本转成真正的 JSON 值。
+
+    返回 None 表示该默认值与声明类型不符、无法解析：调用方必须拒绝发布，
+    不能悄悄转成 False 或字符串兜底，否则 schema 会 advertise 一个与
+    声明类型矛盾的值，模型回填后必然被 validate_args 拒绝。
+    """
     value = raw.strip().strip("\"'")
-    try:
-        if param_type == "integer":
+    if param_type == "integer":
+        try:
             return int(value)
-        if param_type == "number":
+        except (ValueError, TypeError):
+            return None
+    if param_type == "number":
+        try:
             return float(value)
-        if param_type == "boolean":
-            return value.lower() in ("true", "yes", "1")
-        if param_type in ("array", "object"):
-            return json.loads(value)
-    except (ValueError, TypeError, json.JSONDecodeError):
-        return raw.strip()
+        except (ValueError, TypeError):
+            return None
+    if param_type == "boolean":
+        low = value.lower()
+        if low in ("true", "yes", "1"):
+            return True
+        if low in ("false", "no", "0"):
+            return False
+        return None
+    if param_type in ("array", "object"):
+        try:
+            parsed = json.loads(value)
+        except (ValueError, TypeError, json.JSONDecodeError):
+            return None
+        if param_type == "array" and not isinstance(parsed, list):
+            return None
+        if param_type == "object" and not isinstance(parsed, dict):
+            return None
+        return parsed
+    # string 及其他类型保留去引号后的原文
     return value
 
 
@@ -158,6 +180,8 @@ def parse_tool_from_file(filepath: str) -> ToolDefinition | None:
         # 解析缩进格式的参数定义
         current_param = None
         current_indent = None
+        # default 可能写在 type 之前，先记原文，等全部属性解析完再按最终类型转换
+        raw_defaults: dict[str, str] = {}
 
         for line in params_text.split("\n"):
             if not line.strip():
@@ -187,14 +211,23 @@ def parse_tool_from_file(filepath: str) -> ToolDefinition | None:
                     elif prop_name == "required":
                         current_param.required = prop_value.lower() in ("true", "yes", "1")
                     elif prop_name == "default":
-                        # default 在工具定义里是文本，若原样放进 JSON Schema，
-                        # integer/number/boolean 会变成字符串，模型按 schema 回填时
-                        # 必然被 validate_args 的 "应为整数/数字/布尔值" 拒绝。
-                        current_param.default = _parse_default(prop_value, current_param.param_type)
+                        # 只暂存原文：此时 type 可能还没出现
+                        raw_defaults[current_param.name] = prop_value
                     elif prop_name == "enum":
                         try:
                             current_param.enum = json.loads(prop_value)
                         except (json.JSONDecodeError, ValueError):
                             current_param.enum = [v.strip().strip("\"'") for v in prop_value.strip("[]").split(",")]
+
+        # type 已全部确定，此时再转换 default；非法值不发布到 schema
+        for name, raw in raw_defaults.items():
+            param = tool.parameters.get(name)
+            if param is None:
+                continue
+            parsed = _parse_default(raw, param.param_type)
+            if parsed is None:
+                print(f"[ToolParser] 忽略参数 {name} 与类型 {param.param_type} 不符的 default: {raw!r}")
+                continue
+            param.default = parsed
 
     return tool

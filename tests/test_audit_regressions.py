@@ -108,6 +108,7 @@ def test_ollama_stream_emits_native_tool_calls():
     calls = [c for ch in chunks for c in ch.tool_calls]
     assert len(calls) == 1
     assert calls[0]["function"]["name"] == "calculator"
+    assert calls[0]["function"]["arguments"] == {"expression": "1+2"}
 
 
 def test_streaming_agent_executes_native_tool_calls():
@@ -149,7 +150,7 @@ def test_normalize_native_calls_dict_and_object():
 
 
 def test_stream_native_calls_take_precedence_over_text():
-    """同一调用同时出现在原生 tool_calls 与文本时应去重，原生优先"""
+    """原生与文本调用参数不同时，必须执行原生那一个，且只执行一次"""
 
     class HybridBackend(FakeBackend):
         def __init__(self):
@@ -161,16 +162,19 @@ def test_stream_native_calls_take_precedence_over_text():
                 yield StreamChunk(content="完成")
                 return
             yield StreamChunk(
-                content='{"tool": "calculator", "parameters": {"expression": "1+2"}}',
+                content='{"tool": "calculator", "parameters": {"expression": "100+200"}}',
                 tool_calls=[{"function": {"name": "calculator", "arguments": {"expression": "1+2"}}}],
             )
 
     loader = make_loader()
     conv = Conversation(id="t")
     agent = make_agent(backend=HybridBackend(), conversation=conv, loader=loader)
-    list(agent.run("q", stream=True))
+    text = "".join(c.content for c in agent.run("q", stream=True))
     tool_msgs = [m for m in conv.messages if m.role == "tool"]
     assert len(tool_msgs) == 1
+    assert json.loads(tool_msgs[0].content)["output"]["result"] == 3
+    assert "300" not in text
+    assert '[工具调用] calculator: {"expression": "1+2"}' in text
 
 
 # ---------------------------------------------------------------- 内联 JSON 解析
@@ -241,7 +245,13 @@ def test_parse_default_fallback():
     assert _parse_default("yes", "boolean") is True
     assert _parse_default('"iso"', "string") == "iso"
     assert _parse_default("[1, 2]", "array") == [1, 2]
-    assert _parse_default("oops", "integer") == "oops"
+    # 与声明类型不符的 default 必须拒绝发布，不能退化成字符串/False 兜底
+    assert _parse_default("oops", "integer") is None
+    assert _parse_default("maybe", "boolean") is None
+    assert _parse_default("nope", "number") is None
+    assert _parse_default("oops", "array") is None
+    assert _parse_default("oops", "object") is None
+    assert _parse_default('"1,2"', "array") is None
 
 
 # ---------------------------------------------------------------- 后端 chat_complete 规范化
@@ -322,3 +332,211 @@ def test_backend_convert_messages_keeps_tool_call_id():
     backend = OpenAIBackend(base_url="https://example.invalid/v1", api_key="k")
     out = backend._convert_messages([ChatMessage(role="tool", content="ok", tool_call_id="call_1")])
     assert out[0]["tool_call_id"] == "call_1"
+
+
+# ---------------------------------------------------------------- AI 评审意见回归
+
+
+class _SseResp:
+    def __init__(self, lines):
+        self.lines = lines
+        self.status_code = 200
+
+    def raise_for_status(self):
+        pass
+
+    def iter_lines(self):
+        return iter(self.lines)
+
+
+def _sse(events):
+    return [f"data: {json.dumps(e)}".encode() for e in events] + [b"data: [DONE]"]
+
+
+def _openai_delta(*, tool_calls=None, content="", finish_reason=None):
+    return {
+        "choices": [
+            {
+                "delta": {"tool_calls": tool_calls} if tool_calls else {"content": content},
+                "finish_reason": finish_reason,
+            }
+        ]
+    }
+
+
+def test_openai_stream_accumulates_fragmented_tool_calls(monkeypatch):
+    """跨多个 SSE 事件的分片必须拼成一个完整调用，且只发一次"""
+    lines = _sse(
+        [
+            _openai_delta(
+                tool_calls=[{"index": 0, "id": "call_1", "function": {"name": "calculator", "arguments": ""}}]
+            ),
+            _openai_delta(tool_calls=[{"index": 0, "function": {"arguments": '{"expression": '}}]),
+            _openai_delta(tool_calls=[{"index": 0, "function": {"arguments": '"1+2"}'}}]),
+            _openai_delta(content="稍等", finish_reason="tool_calls"),
+        ]
+    )
+    monkeypatch.setattr("core.backend.requests.post", lambda *a, **k: _SseResp(lines))
+    backend = OpenAIBackend(base_url="http://fake/v1")
+    chunks = list(backend.chat(model="m", messages=[], stream=True))
+    emitted = [c for ch in chunks for c in ch.tool_calls]
+    assert len(emitted) == 1, "分片不能在到达时就被当作完整调用发出"
+    assert emitted[0]["id"] == "call_1"
+    assert emitted[0]["function"] == {"name": "calculator", "arguments": {"expression": "1+2"}}
+    assert "稍等" in "".join(ch.content for ch in chunks)
+
+
+def test_openai_stream_rejects_huge_index(monkeypatch):
+    lines = _sse(
+        [
+            _openai_delta(tool_calls=[{"index": 10**9, "function": {"name": "calculator", "arguments": "{}"}}]),
+            _openai_delta(finish_reason="tool_calls"),
+        ]
+    )
+    monkeypatch.setattr("core.backend.requests.post", lambda *a, **k: _SseResp(lines))
+    backend = OpenAIBackend(base_url="http://fake/v1")
+    chunks = list(backend.chat(model="m", messages=[], stream=True))
+    assert [c for ch in chunks for c in ch.tool_calls] == []
+    for bad in (-1, True, "7", None, 1.5):
+        bad_lines = _sse([_openai_delta(tool_calls=[{"index": bad, "function": {"name": "x", "arguments": "{}"}}])])
+        monkeypatch.setattr("core.backend.requests.post", lambda *a, _lines=bad_lines, **k: _SseResp(_lines))
+        assert [c for ch in list(backend.chat(model="m", messages=[], stream=True)) for c in ch.tool_calls] == []
+
+
+def test_llamacpp_stream_accumulates_fragmented_tool_calls(monkeypatch):
+    lines = _sse(
+        [
+            _openai_delta(tool_calls=[{"index": 0, "id": "c1", "function": {"name": "calculator"}}]),
+            _openai_delta(tool_calls=[{"index": 0, "function": {"arguments": '{"expression": "2+3"}'}}]),
+            _openai_delta(finish_reason="tool_calls"),
+        ]
+    )
+    monkeypatch.setattr("core.backend.requests.post", lambda *a, **k: _SseResp(lines))
+    backend = LlamaCppBackend(host="localhost", port=1)
+    chunks = list(backend.chat(model="m", messages=[], stream=True))
+    emitted = [c for ch in chunks for c in ch.tool_calls]
+    assert len(emitted) == 1
+    assert emitted[0]["function"]["arguments"] == {"expression": "2+3"}
+
+
+def test_assistant_history_keeps_native_tool_calls():
+    """assistant 历史条目必须带 tool_calls，OpenAI 转换时才不会丢调用上下文"""
+
+    class B(FakeBackend):
+        def __init__(self):
+            self.n = 0
+
+        def chat(self, **kwargs):
+            self.n += 1
+            if self.n > 1:
+                yield StreamChunk(content="完成")
+                return
+            yield StreamChunk(
+                tool_calls=[{"id": "call_9", "function": {"name": "calculator", "arguments": {"expression": "1+2"}}}]
+            )
+
+    conv = Conversation(id="t")
+    agent = make_agent(backend=B(), conversation=conv)
+    list(agent.run("q", stream=True))
+    assistant = next(m for m in conv.messages if m.role == "assistant")
+    assert assistant.metadata.get("tool_calls")
+    assert assistant.metadata["tool_calls"][0]["id"] == "call_9"
+    converted = OpenAIBackend(base_url="http://fake/v1")._convert_messages(conv.get_context_messages())
+    with_calls = [m for m in converted if m.get("tool_calls")]
+    assert len(with_calls) == 1
+    assert with_calls[0]["tool_calls"][0]["id"] == "call_9"
+    replies = [m for m in converted if m["role"] == "tool"]
+    assert replies and replies[0]["tool_call_id"] == "call_9"
+
+
+def test_tool_result_persisted_before_yield():
+    """消费者在工具结果 chunk 处停止，副作用结果仍必须已在历史里"""
+
+    class B(FakeBackend):
+        def chat(self, **kwargs):
+            yield StreamChunk(tool_calls=[{"function": {"name": "calculator", "arguments": {"expression": "1+2"}}}])
+
+    conv = Conversation(id="t")
+    agent = make_agent(backend=B(), conversation=conv)
+    gen = agent.run("q", stream=True)
+    for chunk in gen:
+        if "[工具结果]" in (chunk.content or ""):
+            break
+    assert [m for m in conv.messages if m.role == "tool"], "结果未落历史，后续回合会重复执行"
+    assert json.loads(next(m for m in conv.messages if m.role == "tool").content)["output"]["result"] == 3
+
+
+def test_canonical_args_dedups_nested_key_order():
+    a = make_agent()
+    text = (
+        '{"tool": "echo", "parameters": {"a": {"x": 1, "y": 2}}}{"tool": "echo", "parameters": {"a": {"y": 2, "x": 1}}}'
+    )
+    assert len(a._extract_tool_calls(text)) == 1
+
+
+def test_non_stream_assistant_history_keeps_tool_calls():
+    class B(FakeBackend):
+        def chat_complete(self, **kwargs):
+            return {
+                "message": {
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "c7", "function": {"name": "calculator", "arguments": {"expression": "2+2"}}}
+                    ],
+                }
+            }
+
+    conv = Conversation(id="t")
+    agent = make_agent(backend=B(), conversation=conv)
+    list(agent.run("q", stream=False))
+    assistant = next(m for m in conv.messages if m.role == "assistant")
+    assert assistant.metadata["tool_calls"][0]["id"] == "c7"
+
+
+def _write_tool(tmp_path, body):
+    p = tmp_path / "t.py"
+    p.write_text('"""\nTOOL_NAME: demo\nTOOL_PARAMETERS:\n' + body + '\n"""\n', encoding="utf-8")
+    return parse_tool_from_file(str(p))
+
+
+def test_default_before_type_uses_final_type(tmp_path):
+    tool = _write_tool(tmp_path, "    count:\n        default: 7\n        type: integer\n")
+    assert tool.to_ollama_format()["function"]["parameters"]["properties"]["count"]["default"] == 7
+    assert isinstance(tool.parameters["count"].default, int)
+
+
+def test_malformed_typed_default_is_not_published(tmp_path):
+    tool = _write_tool(tmp_path, "    count:\n        type: integer\n        default: oops\n")
+    assert "default" not in tool.to_ollama_format()["function"]["parameters"]["properties"]["count"]
+    tool2 = _write_tool(tmp_path, "    flag:\n        type: boolean\n        default: maybe\n")
+    assert "default" not in tool2.to_ollama_format()["function"]["parameters"]["properties"]["flag"]
+
+
+def test_shell_exec_rejects_shell_launching_options():
+    from tools import shell_exec
+
+    for cmd in (
+        "find . -exec sh -c 'id' \\;",
+        "find . -execdir rm {} \\;",
+        "find . -delete",
+        "xargs sh",
+        "env sh -c id",
+        "ls sh",
+    ):
+        ok, _ = shell_exec._check_whitelist(cmd)
+        assert ok is False, cmd
+    assert shell_exec.run("find . -exec sh -c 'id' \\;")["success"] is False
+    assert shell_exec.run("xargs echo hi")["success"] is False
+
+
+def test_shell_exec_side_effects_require_explicit_approval(tmp_path):
+    from tools import shell_exec
+
+    out = shell_exec.run("mkdir newdir", working_dir=str(tmp_path))
+    assert out["success"] is False and "批准" in out["error"]
+    assert not (tmp_path / "newdir").exists()
+    ok = shell_exec.run("mkdir newdir", working_dir=str(tmp_path), approved=True)
+    assert ok["success"] is True
+    assert (tmp_path / "newdir").is_dir()
+    # 只读命令无需批准
+    assert shell_exec.run("seq 1 2")["success"] is True

@@ -136,11 +136,35 @@ class AgentLoop:
         seen = set()
         unique_calls = []
         for tc in tool_calls:
-            key = (tc.get("name", ""), str(sorted(tc.get("arguments", {}).items())))
+            key = (tc.get("name", ""), self._canonical_args(tc.get("arguments", {})))
             if key not in seen:
                 seen.add(key)
                 unique_calls.append(tc)
         return unique_calls
+
+    @staticmethod
+    def _canonical_args(value):
+        """递归规范化嵌套参数，使键顺序不同但语义相同的调用得到同一个去重键。"""
+        if isinstance(value, dict):
+            return tuple(sorted((str(k), AgentLoop._canonical_args(v)) for k, v in value.items()))
+        if isinstance(value, (list, tuple)):
+            return tuple(AgentLoop._canonical_args(v) for v in value)
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            return (type(value).__name__, value)
+        return (type(value).__name__, repr(value))
+
+    @staticmethod
+    def _history_tool_calls(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """执行格式 -> 消息历史用的 function 格式（OpenAI/Ollama 均可识别）。"""
+        return [
+            {
+                "id": c.get("id", ""),
+                "type": "function",
+                "function": {"name": c.get("name", ""), "arguments": c.get("arguments", {})},
+            }
+            for c in calls
+            if c.get("name")
+        ]
 
     @staticmethod
     def _normalize_native_calls(calls: list[Any]) -> list[dict[str, Any]]:
@@ -241,14 +265,19 @@ class AgentLoop:
                 tool_calls = self._extract_tool_calls(full_response)
                 # 原生调用优先；文本调用作为无法产生原生 tool_calls 的后端的降级方案
                 if native_tool_calls:
-                    tool_calls = native_tool_calls + [
-                        tc
-                        for tc in tool_calls
-                        if (tc.get("name"), str(sorted(tc.get("arguments", {}).items())))
-                        not in {(c.get("name"), str(sorted(c.get("arguments", {}).items()))) for c in native_tool_calls}
-                    ]
+                    # 原生 tool_calls 是模型的正式调用通道，文本提取只是没有
+                    # 原生能力的后端的降级方案。两者并存时必须只执行原生调用，
+                    # 否则提示词注入进文本里的伪调用也会被一并执行。
+                    tool_calls = native_tool_calls
 
-                self.conversation.add_message("assistant", full_response, thinking=full_thinking)
+                # assistant 轮次必须带上原生 tool_calls，否则 OpenAI 兼容端点
+                # 收到只有 tool_call_id 的 tool 回复时会拒绝历史/丢失调用上下文。
+                self.conversation.add_message(
+                    "assistant",
+                    full_response,
+                    thinking=full_thinking,
+                    tool_calls=self._history_tool_calls(tool_calls),
+                )
 
                 if not tool_calls:
                     # 没有工具调用，对话结束
@@ -267,6 +296,14 @@ class AgentLoop:
                     )
 
                     result = self.tool_loader.execute(tc["name"], tc["arguments"])
+                    # 副作用已发生：必须在 yield 之前落历史。若消费者在工具结果
+                    # chunk 处停止迭代，后续回合仍能知道该操作已执行过。
+                    self.conversation.add_message(
+                        "tool",
+                        json.dumps(result, ensure_ascii=False),
+                        tool_call_id=tc.get("id", ""),
+                        name=tc["name"],
+                    )
 
                     if result["success"]:
                         output = result["output"]
@@ -295,11 +332,6 @@ class AgentLoop:
                             )
                         )
 
-                    # 添加工具结果到对话
-                    self.conversation.add_message(
-                        "tool", json.dumps(result, ensure_ascii=False), tool_call_id=tc.get("id", ""), name=tc["name"]
-                    )
-
             else:
                 # 非流式（后续迭代或不需要流式）
                 response = self.backend.chat_complete(
@@ -321,7 +353,17 @@ class AgentLoop:
                 thinking_content = msg.get("thinking", "")
                 native_tool_calls = msg.get("tool_calls", [])
 
-                self.conversation.add_message("assistant", content, thinking=thinking_content)
+                # 先算好工具调用，才能把原生 tool_calls 一并写进 assistant 历史
+                tool_calls = self._normalize_native_calls(native_tool_calls)
+                if not tool_calls:
+                    tool_calls = self._extract_tool_calls(content)
+
+                self.conversation.add_message(
+                    "assistant",
+                    content,
+                    thinking=thinking_content,
+                    tool_calls=self._history_tool_calls(tool_calls),
+                )
 
                 # 输出思考内容
                 if thinking_content:
@@ -335,18 +377,13 @@ class AgentLoop:
                 if not native_tool_calls and not self._has_tool_calls(content):
                     break
 
-                # 提取工具调用
-                tool_calls = self._normalize_native_calls(native_tool_calls)
-                if not tool_calls:
-                    tool_calls = self._extract_tool_calls(content)
-
                 for tc in tool_calls:
                     yield StreamChunk(content=f"\n[工具调用] {tc['name']}\n")
                     result = self.tool_loader.execute(tc["name"], tc["arguments"])
                     result_text = json.dumps(result, ensure_ascii=False)
-                    yield StreamChunk(content=f"[工具结果] {result_text}\n")
-
+                    # 副作用已发生，先在 yield 之前落历史
                     self.conversation.add_message("tool", result_text, tool_call_id=tc.get("id", ""), name=tc["name"])
+                    yield StreamChunk(content=f"[工具结果] {result_text}\n")
 
         if iteration >= self.max_iterations:
             yield StreamChunk(content="\n[系统] 已达到最大迭代次数，对话终止。\n")
