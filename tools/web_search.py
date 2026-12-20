@@ -103,74 +103,40 @@ def _search_duckduckgo(query: str, max_results: int = 5) -> list:
         resp.raise_for_status()
         html = resp.text
 
-        # 提取搜索结果：DuckDuckGo HTML 版的结果在 class="result" 中
-        # 使用正则匹配结果块
-        result_blocks = re.findall(
-            r'<a rel="nofollow" class="result__a"[^>]*href="([^"]*)"[^>]*>(.*?)</a>.*?'
-            r'<a class="result__snippet"[^>]*>(.*?)</a>',
-            html,
-            re.DOTALL,
-        )
+        # 以结果链接为锚点切块：每个 result__a 到下一条 result__a 之间属于同一条
+        # 结果，摘要只在该块内查找。原先整页正则用 .*? 把链接与摘要连在一起，
+        # 某条结果没有摘要时（DDG 很常见）会把下一条结果的摘要错配给它，并让
+        # 那一条结果整个消失，max_results 也随之失真。
+        result_re = re.compile(r'(<a\s+[^>]*class="result__a"[^>]*>)(.*?)</a>', re.DOTALL | re.I)
+        snippet_re = re.compile(r'<a[^>]*class="result__snippet"[^>]*>(.*?)</a>', re.DOTALL)
 
-        if not result_blocks:
-            # 备用匹配模式：先尝试带 href 的完整匹配
-            result_blocks_v2 = re.findall(
-                r'<a[^>]*class="result__a"[^>]*href="([^"]*)"[^>]*>(.*?)</a>.*?'
-                r'<a[^>]*class="result__snippet"[^>]*>(.*?)</a>',
-                html,
-                re.DOTALL,
+        def clean(s):
+            return re.sub(r"<[^>]+>", "", s).strip()
+
+        matches = list(result_re.finditer(html))
+        for i, m in enumerate(matches[:max_results]):
+            end = matches[i + 1].start() if i + 1 < len(matches) else len(html)
+            block = html[m.start() : end]
+            clean_title = clean(m.group(2))
+            if not clean_title:
+                continue
+            sm = snippet_re.search(block)
+            clean_snippet = clean(sm.group(1)) if sm else ""
+            # DuckDuckGo 的链接是跳转链接，从 href 中提取实际 URL；
+            # 无 href 的降级场景保持 url 为空。
+            actual_url = ""
+            href = re.search(r'href="([^"]*)"', m.group(1))
+            if href:
+                uddg = re.search(r"uddg=([^&]+)", href.group(1))
+                if uddg:
+                    actual_url = unquote(uddg.group(1))
+            results.append(
+                {
+                    "title": clean_title,
+                    "snippet": clean_snippet,
+                    "url": actual_url,
+                }
             )
-            if result_blocks_v2:
-                for link, title, snippet in result_blocks_v2[:max_results]:
-                    clean_title = re.sub(r"<[^>]+>", "", title).strip()
-                    clean_snippet = re.sub(r"<[^>]+>", "", snippet).strip()
-                    actual_url = ""
-                    match = re.search(r"uddg=([^&]+)", link)
-                    if match:
-                        actual_url = unquote(match.group(1))
-                    if clean_title:
-                        results.append(
-                            {
-                                "title": clean_title,
-                                "snippet": clean_snippet,
-                                "url": actual_url,
-                            }
-                        )
-            else:
-                # 最终降级：无 href 的匹配
-                result_blocks = re.findall(
-                    r'<a[^>]*class="result__a"[^>]*>(.*?)</a>.*?'
-                    r'<a[^>]*class="result__snippet"[^>]*>(.*?)</a>',
-                    html,
-                    re.DOTALL,
-                )
-                for title, snippet in result_blocks[:max_results]:
-                    clean_title = re.sub(r"<[^>]+>", "", title).strip()
-                    clean_snippet = re.sub(r"<[^>]+>", "", snippet).strip()
-                    if clean_title:
-                        results.append(
-                            {
-                                "title": clean_title,
-                                "snippet": clean_snippet,
-                                "url": "",
-                            }
-                        )
-        else:
-            for link, title, snippet in result_blocks[:max_results]:
-                clean_title = re.sub(r"<[^>]+>", "", title).strip()
-                clean_snippet = re.sub(r"<[^>]+>", "", snippet).strip()
-                # DuckDuckGo 的链接是跳转链接，提取实际 URL
-                actual_url = ""
-                match = re.search(r"uddg=([^&]+)", link)
-                if match:
-                    actual_url = unquote(match.group(1))
-                results.append(
-                    {
-                        "title": clean_title,
-                        "snippet": clean_snippet,
-                        "url": actual_url,
-                    }
-                )
 
     except requests.RequestException as e:
         logger.warning("DuckDuckGo HTML 搜索失败: %s", e)
