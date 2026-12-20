@@ -108,6 +108,11 @@ class Conversation:
 
         # 取最近的消息
         recent = self.messages[-max_messages:] if len(self.messages) > max_messages else self.messages
+        # 窗口边界可能落在 assistant(tool_calls) 与其 tool 回复之间：此时发给
+        # OpenAI 兼容端点的第一条消息是孤立 tool 消息，服务端会因找不到前置
+        # tool_calls 而拒绝请求。跳过开头连续的 tool 消息，保持上下文可提交。
+        while recent and recent[0].role == "tool":
+            recent = recent[1:]
         for msg in recent:
             # 跳过已经被 system_prompt 覆盖的原始 system 消息
             if msg.role == "system" and self.system_prompt and msg is self.messages[0]:
