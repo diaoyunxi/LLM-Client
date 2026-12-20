@@ -210,5 +210,57 @@ class TestNotifyStep:
         agent._notify_step(AgentStep(step_type="think"))
 
 
+# ---------------------------------------------------------------------------
+# 迭代上限提示
+# ---------------------------------------------------------------------------
+class TestIterationLimitNotice:
+    """正常结束与真正耗尽迭代时的提示行为"""
+
+    @staticmethod
+    def _collect(backend, max_iterations=1, stream=True):
+        from core.agent import AgentLoop
+
+        agent = AgentLoop(
+            backend=backend,
+            conversation=MockConversation(),
+            tool_loader=MockToolLoader(),
+            model="test-model",
+            max_iterations=max_iterations,
+        )
+        return "".join(chunk.content for chunk in agent.run("hi", stream=stream))
+
+    def test_stream_normal_finish_on_last_iteration_has_no_warning(self):
+        from core.backend import StreamChunk
+
+        class Backend(MockBackend):
+            def chat(self, **kwargs):
+                return iter([StreamChunk(content="done")])
+
+        assert "已达到最大迭代次数" not in self._collect(Backend())
+
+    def test_stream_exhausted_iterations_has_warning(self):
+        from core.backend import StreamChunk
+
+        class Backend(MockBackend):
+            def chat(self, **kwargs):
+                return iter([StreamChunk(content='```tool\n{"tool": "echo", "parameters": {}}\n```')])
+
+        assert "已达到最大迭代次数" in self._collect(Backend(), max_iterations=2)
+
+    def test_non_stream_normal_finish_has_no_warning(self):
+        class Backend(MockBackend):
+            def chat_complete(self, **kwargs):
+                return {"message": {"content": "done"}}
+
+        assert "已达到最大迭代次数" not in self._collect(Backend(), stream=False)
+
+    def test_non_stream_error_finish_has_no_warning(self):
+        class Backend(MockBackend):
+            def chat_complete(self, **kwargs):
+                return {"error": "backend down"}
+
+        assert "已达到最大迭代次数" not in self._collect(Backend(), stream=False)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
